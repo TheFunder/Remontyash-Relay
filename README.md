@@ -1,4 +1,4 @@
-# Remontyash Relay v2.0
+# Remontyash Relay v2.0.1 (fun edition)
 
 **Remontyash Relay** — быстрый и компактный десктопный VPN- и DPI-клиент для Windows на Rust (`egui`), построенный с нуля на базе ядра **Citrus** и встроенного **Zapret 2.0.0**.
 
@@ -29,7 +29,7 @@
 
 ## Установка
 
-1. Скачайте установщик `RemontyashRelay-2.0-Setup-windows-x64.exe` со страницы [Releases](https://github.com/TheFunder/Remontyash-Relay/releases).
+1. Скачайте установщик `RemontyashRelay-2.0.1-Setup-windows-x64.exe` со страницы [Releases](https://github.com/TheFunder/Remontyash-Relay/releases).
 2. Запустите установщик и следуйте инструкциям.
 3. При первом запуске добавьте подписку или ссылку на сервер на вкладке **Серверы**.
 

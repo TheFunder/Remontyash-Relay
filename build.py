@@ -380,7 +380,7 @@ def main() -> int:
     print(f"[inno] Compiling {iss_path}")
     subprocess.run([iscc, str(iss_path)], cwd=ROOT, check=True)
 
-    setup_exe = DIST_DIR / "RemontyashRelay-2.0-Setup-windows-x64.exe"
+    setup_exe = DIST_DIR / "RemontyashRelay-2.0.1-Setup-windows-x64.exe"
     if not setup_exe.is_file():
         raise FileNotFoundError(f"Installer missing at {setup_exe}")
     print(f"[done] Installer ready: {setup_exe} ({setup_exe.stat().st_size:,} B)")

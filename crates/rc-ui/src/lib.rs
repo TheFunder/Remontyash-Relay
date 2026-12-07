@@ -3,6 +3,7 @@
 
 pub mod backdrop;
 pub mod icons;
+pub mod minigames;
 pub mod pages;
 pub mod theme;
 pub mod widgets;
@@ -65,6 +66,7 @@ pub struct RemontyashApp {
     allow_exit: Arc<AtomicBool>,
     announcement: AnnouncementData,
     announcement_open: bool,
+    minigames_state: crate::minigames::MinigamesState,
     rounding_applied: bool,
 }
 
@@ -96,6 +98,7 @@ impl RemontyashApp {
             allow_exit,
             announcement: AnnouncementData::default(),
             announcement_open: false,
+            minigames_state: crate::minigames::MinigamesState::default(),
             rounding_applied: false,
         }
     }
@@ -331,6 +334,7 @@ impl eframe::App for RemontyashApp {
                                         &snap,
                                         &self.tx,
                                         &mut home_nav,
+                                        &mut self.minigames_state,
                                     ),
                                     NavTab::Servers => pages::servers::render(
                                         ui,
@@ -379,6 +383,8 @@ impl eframe::App for RemontyashApp {
                 .tx
                 .send(UiAction::MarkAnnouncementRead(self.announcement.id.clone()));
         }
+
+        self.minigames_state.show_modal(ctx, &theme);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

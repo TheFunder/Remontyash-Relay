@@ -29,13 +29,61 @@ pub fn render(
     snap: &UiSnapshot,
     tx: &Sender<UiAction>,
     nav: &mut HomeNavRequests,
+    minigames: &mut crate::minigames::MinigamesState,
 ) {
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        ui.label(
-            RichText::new("Remontyash Relay")
-                .font(font_display(20.0))
-                .color(theme.text_primary),
-        );
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Remontyash Relay")
+                    .font(font_display(20.0))
+                    .color(theme.text_primary),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Subtle, barely noticeable toggle button for mini-games & calculator
+                let (br, bresp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+                let alpha = if minigames.panel_open {
+                    190
+                } else if bresp.hovered() {
+                    150
+                } else {
+                    42
+                };
+                let bg = if minigames.panel_open || bresp.hovered() {
+                    theme.card_l2
+                } else {
+                    egui::Color32::from_rgba_unmultiplied(
+                        theme.card_l2.r(),
+                        theme.card_l2.g(),
+                        theme.card_l2.b(),
+                        alpha,
+                    )
+                };
+                ui.painter().circle_filled(br.center(), 13.0, bg);
+                let fg = if minigames.panel_open {
+                    theme.accent
+                } else {
+                    egui::Color32::from_rgba_unmultiplied(
+                        theme.text_muted.r(),
+                        theme.text_muted.g(),
+                        theme.text_muted.b(),
+                        alpha.saturating_add(45),
+                    )
+                };
+                ui.painter().text(
+                    br.center(),
+                    Align2::CENTER_CENTER,
+                    "✦",
+                    font_body_sb(12.0),
+                    fg,
+                );
+                if bresp
+                    .on_hover_text("Мини-игры и калькулятор")
+                    .clicked()
+                {
+                    minigames.panel_open = !minigames.panel_open;
+                }
+            });
+        });
         ui.add_space(12.0);
 
         let active_node = snap.connected_server.as_ref().or_else(|| {
@@ -716,6 +764,11 @@ pub fn render(
                 });
             });
         });
+
+        if minigames.panel_open {
+            ui.add_space(12.0);
+            crate::minigames::render_launcher_panel(ui, theme, minigames);
+        }
     });
 }
 

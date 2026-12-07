@@ -48,9 +48,10 @@ pub fn load_or_migrate_config() -> (StoredConfig, Option<String>) {
     }
 
     let mut cfg = StoredConfig::default();
-    let notice = try_migrate_legacy(&mut cfg);
+    // Do not auto-import stale/fake servers from legacy RemontyashConnect installations.
+    cfg.migrated_legacy = true;
     let _ = save_config(&cfg);
-    (cfg, notice)
+    (cfg, None)
 }
 
 pub fn save_config(cfg: &StoredConfig) -> Result<(), String> {
@@ -63,6 +64,7 @@ pub fn save_config(cfg: &StoredConfig) -> Result<(), String> {
     fs::write(&path, json).map_err(|e| format!("Не удалось сохранить config.json: {e}"))
 }
 
+#[allow(dead_code)]
 fn try_migrate_legacy(cfg: &mut StoredConfig) -> Option<String> {
     if cfg.migrated_legacy || !cfg.nodes.is_empty() || !cfg.subscriptions.is_empty() {
         return None;
@@ -100,6 +102,7 @@ fn try_migrate_legacy(cfg: &mut StoredConfig) -> Option<String> {
     ))
 }
 
+#[allow(dead_code)]
 fn extract_legacy_file(
     _path: &Path,
     content: &str,

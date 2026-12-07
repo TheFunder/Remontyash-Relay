@@ -1,5 +1,5 @@
 #define MyAppName "Remontyash Relay"
-#define MyAppVersion "2.0"
+#define MyAppVersion "2.0.1"
 #define MyAppPublisher "TheFunder"
 #define MyAppURL "https://github.com/TheFunder/Remontyash-Relay"
 #define MyAppExeName "RemontyashConnect.exe"
@@ -19,7 +19,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 OutputDir=..\dist
-OutputBaseFilename=RemontyashRelay-2.0-Setup-windows-x64
+OutputBaseFilename=RemontyashRelay-2.0.1-Setup-windows-x64
 SetupIconFile=..\assets\app_icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/max
