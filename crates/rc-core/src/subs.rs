@@ -182,8 +182,85 @@ pub struct SubscriptionFetchResult {
     pub web_page_url: Option<String>,
 }
 
-/// Fetches a remote subscription URL (including Mikan panel headers,
-/// `subscription-userinfo`, `profile-title`, JSON/YAML/Base64/URI) or imports from disk.
+async fn fetch_url_with_ua(
+    client: &reqwest::Client,
+    url: &str,
+    user_agent: &str,
+    include_mikan_headers: bool,
+) -> Result<(reqwest::header::HeaderMap, String), String> {
+    let mut req = client.get(url).header("User-Agent", user_agent);
+    if include_mikan_headers {
+        req = req
+            .header("X-Mikan-App", "kabosu/0.2.1-beta.1")
+            .header("X-Mikan-Features", "groups, conn")
+            .header("x-device-os", "windows")
+            .header("x-app-version", crate::APP_VERSION);
+    }
+    let resp = req.send().await.map_err(|e| classify_http_error(&e))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("Сервер подписки вернул код {}", status.as_u16()));
+    }
+    let headers = resp.headers().clone();
+    let text = resp
+        .text()
+        .await
+        .map_err(|_| "Не удалось прочитать ответ сервера подписки".to_string())?;
+    Ok((headers, text))
+}
+
+fn build_fetch_result(
+    headers: &reqwest::header::HeaderMap,
+    text: &str,
+    fallback_group: &str,
+) -> Option<SubscriptionFetchResult> {
+    let title = headers
+        .get("profile-title")
+        .and_then(|v| v.to_str().ok())
+        .and_then(decode_profile_title);
+    let is_mikan_panel = headers
+        .keys()
+        .any(|k| k.as_str().to_ascii_lowercase().starts_with("x-mikan-"));
+    let mikan_conn = headers
+        .get("x-mikan-conn")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let update_interval_hours = headers
+        .get("profile-update-interval")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    let web_page_url = headers
+        .get("profile-web-page-url")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let (used_bytes, total_bytes, expire_ts) = headers
+        .get("subscription-userinfo")
+        .and_then(|v| v.to_str().ok())
+        .map(parse_subscription_userinfo)
+        .unwrap_or((None, None, None));
+
+    let effective_group = title.as_deref().unwrap_or(fallback_group);
+    let parsed = parse_subscription_payload(text, effective_group);
+    if parsed.is_empty() {
+        return None;
+    }
+    Some(SubscriptionFetchResult {
+        nodes: parsed,
+        title,
+        is_mikan_panel,
+        mikan_conn,
+        update_interval_hours,
+        used_bytes,
+        total_bytes,
+        expire_ts,
+        web_page_url,
+    })
+}
+
+/// Fetches a remote subscription URL (Mikan, Clash/Mihomo, Sing-Box, 3X-UI, Marzban, Remnawave,
+/// V2RayN Base64, JSON/YAML/URI) with automatic User-Agent fallback, or imports from local disk.
 pub async fn fetch_subscription_nodes(
     client: &reqwest::Client,
     sub: &Subscription,
@@ -194,70 +271,33 @@ pub async fn fetch_subscription_nodes(
     }
 
     let body = if url.starts_with("http://") || url.starts_with("https://") {
-        let resp = client
-            .get(url)
-            .header("User-Agent", "RemontyashRelay/2.0 (Citrus; mihomo)")
-            .header("X-Mikan-App", "kabosu/0.2.1-beta.1")
-            .header("X-Mikan-Features", "groups, conn")
-            .header("x-device-os", "windows")
-            .header("x-app-version", crate::APP_VERSION)
-            .send()
-            .await
-            .map_err(|e| classify_http_error(&e))?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(format!("Сервер подписки вернул код {}", status.as_u16()));
+        let attempts = [
+            ("RemontyashRelay/2.0 (Citrus; mihomo)", true),
+            ("clash-verge/v2.2.3", false),
+            ("v2rayN/6.45", false),
+        ];
+        let mut last_err: Option<String> = None;
+        for (ua, mikan_hdrs) in attempts {
+            match fetch_url_with_ua(client, url, ua, mikan_hdrs).await {
+                Ok((headers, text)) => {
+                    if let Some(res) = build_fetch_result(&headers, &text, &sub.name) {
+                        return Ok(res);
+                    }
+                    last_err = Some("Подписка загружена, но валидные узлы не найдены".to_string());
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    // Only retry alternate User-Agents on HTTP rejection/empty payload, not DNS/TCP timeouts.
+                    if last_err
+                        .as_deref()
+                        .is_some_and(|m| m.contains("тайм-аут") || m.contains("DNS") || m.contains("TLS"))
+                    {
+                        break;
+                    }
+                }
+            }
         }
-
-        let headers = resp.headers();
-        let title = headers
-            .get("profile-title")
-            .and_then(|v| v.to_str().ok())
-            .and_then(decode_profile_title);
-        let is_mikan_panel = headers
-            .keys()
-            .any(|k| k.as_str().to_ascii_lowercase().starts_with("x-mikan-"));
-        let mikan_conn = headers
-            .get("x-mikan-conn")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let update_interval_hours = headers
-            .get("profile-update-interval")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u32>().ok());
-        let web_page_url = headers
-            .get("profile-web-page-url")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let (used_bytes, total_bytes, expire_ts) = headers
-            .get("subscription-userinfo")
-            .and_then(|v| v.to_str().ok())
-            .map(parse_subscription_userinfo)
-            .unwrap_or((None, None, None));
-
-        let text = resp
-            .text()
-            .await
-            .map_err(|_| "Не удалось прочитать ответ сервера подписки".to_string())?;
-        let effective_group = title.as_deref().unwrap_or(&sub.name);
-        let parsed = parse_subscription_payload(&text, effective_group);
-        if parsed.is_empty() {
-            return Err("Подписка загружена, но валидные узлы не найдены".to_string());
-        }
-        return Ok(SubscriptionFetchResult {
-            nodes: parsed,
-            title,
-            is_mikan_panel,
-            mikan_conn,
-            update_interval_hours,
-            used_bytes,
-            total_bytes,
-            expire_ts,
-            web_page_url,
-        });
+        return Err(last_err.unwrap_or_else(|| "Не удалось загрузить подписку".to_string()));
     } else {
         fs::read_to_string(url).map_err(|_| "Локальный файл подписки не найден".to_string())?
     };
@@ -331,21 +371,29 @@ fn classify_http_error(err: &reqwest::Error) -> String {
 /// Parses raw URI text, Base64 blobs, JSON arrays (`mikan-external-subs`),
 /// sing-box `outbounds`, or Clash/Citrus YAML proxy lists.
 pub fn parse_subscription_payload(payload: &str, group: &str) -> Vec<ServerNode> {
-    let mut trimmed = payload.trim().trim_start_matches('\u{feff}').to_string();
+    let mut trimmed = payload.trim().trim_start_matches('\u{feff}').trim().to_string();
     if trimmed.is_empty() {
         return Vec::new();
     }
 
-    // Decode single/wrapped base64 payload if it does not already contain clear URIs or JSON/YAML.
-    if !trimmed.contains("://") && !trimmed.starts_with('{') && !trimmed.starts_with('[') && !trimmed.contains("proxies:") {
+    // Decode single or double-wrapped base64 payload if clear URIs/JSON/YAML aren't visible yet.
+    for _ in 0..2 {
+        if trimmed.contains("://")
+            || trimmed.starts_with('{')
+            || trimmed.starts_with('[')
+            || trimmed.contains("proxies:")
+            || trimmed.contains("outbounds")
+        {
+            break;
+        }
         if let Some(decoded) = decode_b64_any(&trimmed).and_then(|b| String::from_utf8(b).ok()) {
-            if decoded.contains("://")
-                || decoded.trim_start().starts_with('{')
-                || decoded.trim_start().starts_with('[')
-                || decoded.contains("proxies:")
-            {
-                trimmed = decoded;
+            let dec_trim = decoded.trim_start_matches('\u{feff}').trim();
+            if dec_trim.is_empty() || dec_trim == trimmed {
+                break;
             }
+            trimmed = dec_trim.to_string();
+        } else {
+            break;
         }
     }
 
@@ -362,7 +410,7 @@ pub fn parse_subscription_payload(payload: &str, group: &str) -> Vec<ServerNode>
 
     for line in trimmed.lines() {
         let clean = line.trim().trim_start_matches('-').trim();
-        if clean.is_empty() {
+        if clean.is_empty() || clean.starts_with('#') || clean.starts_with("//") {
             continue;
         }
         if let Some(node) = parse_uri(clean, group) {
@@ -406,12 +454,21 @@ fn extract_json_nodes(
             }
         }
     }
-    for key in ["proxies", "outbounds", "nodes", "servers", "external_subs", "links"] {
+    for key in [
+        "proxies",
+        "outbounds",
+        "nodes",
+        "servers",
+        "external_subs",
+        "links",
+        "data",
+        "list",
+    ] {
         if let Some(sub) = obj.get(key) {
             extract_json_nodes(sub, group, out, seen);
         }
     }
-    if obj.get("server").is_some() && obj.get("type").is_some() {
+    if obj.get("type").is_some() && (obj.get("server").is_some() || obj.get("peers").is_some()) {
         if let Some(node) = parse_singbox_outbound(val, group) {
             if seen.insert(node.id.clone()) {
                 out.push(node);
@@ -555,10 +612,27 @@ fn parse_yaml_scalar(raw: &str) -> Value {
 
 fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
     let ty = val.get("type")?.as_str()?.to_ascii_lowercase();
-    let server = val.get("server")?.as_str()?.trim().to_string();
+    if ty == "vmess" {
+        // Legacy VMess is explicitly rejected by Citrus ("VMess was removed from Citrus, use VLESS").
+        return None;
+    }
+
+    // Support both flat `server`+`port`/`server_port` and Sing-Box 1.11+ `peers[0]` WireGuard layout.
+    let first_peer = val
+        .get("peers")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first());
+    let server = val
+        .get("server")
+        .and_then(Value::as_str)
+        .or_else(|| first_peer.and_then(|p| p.get("address").and_then(Value::as_str)))
+        .or_else(|| first_peer.and_then(|p| p.get("server").and_then(Value::as_str)))?
+        .trim()
+        .to_string();
     let port = val
         .get("server_port")
         .or_else(|| val.get("port"))
+        .or_else(|| first_peer.and_then(|p| p.get("port")))
         .and_then(Value::as_u64)
         .and_then(|p| u16::try_from(p).ok())?;
     let raw_name = val
@@ -568,7 +642,13 @@ fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
         .unwrap_or(&server);
     let country = detect_country_code(raw_name);
     let name = crate::clean_node_display_name(raw_name, country.as_deref());
-    let raw_proxy_config = Some(val.clone());
+
+    // Only keep raw Clash/Mihomo objects verbatim; Sing-Box objects serialize through `node_to_citrus_proxy_named`.
+    let is_clash_native = val.get("port").is_some()
+        && val.get("server_port").is_none()
+        && val.get("transport").is_none()
+        && !val.get("tls").is_some_and(Value::is_object);
+    let raw_proxy_config = is_clash_native.then(|| val.clone());
 
     match ty.as_str() {
         "vless" => {
@@ -618,19 +698,36 @@ fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
                         .and_then(|o| o.get("headers"))
                         .and_then(|h| h.get("Host").and_then(Value::as_str))
                 })
+                .or_else(|| {
+                    tr_obj
+                        .and_then(|o| o.get("headers"))
+                        .and_then(|h| h.get("Host").and_then(Value::as_str))
+                })
                 .map(str::to_string);
             let tr_mode = xhttp_opts
+                .or(tr_obj)
                 .and_then(|o| o.get("mode").and_then(Value::as_str))
                 .map(str::to_string);
             let tr_svc = grpc_opts
                 .and_then(|o| o.get("grpc-service-name").and_then(Value::as_str))
                 .or_else(|| tr_obj.and_then(|o| o.get("service_name").and_then(Value::as_str)))
                 .map(str::to_string);
+            let fp = val
+                .get("client-fingerprint")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    tls_obj
+                        .and_then(|t| t.get("utls"))
+                        .and_then(|u| u.get("fingerprint").and_then(Value::as_str))
+                })
+                .map(str::to_string)
+                .or_else(|| Some("chrome".to_string()));
             let id = stable_id("vless", &format!("{server}:{port}:{uuid}:{name}"));
             Some(ServerNode {
                 id,
                 name,
                 group: group.to_string(),
+                sub_id: None,
                 country_code: country,
                 protocol: Protocol::Vless,
                 server,
@@ -641,8 +738,11 @@ fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
                 tls,
                 sni,
                 alpn: Vec::new(),
-                fingerprint: Some("chrome".to_string()),
-                skip_cert_verify: false,
+                fingerprint: fp,
+                skip_cert_verify: tls_obj
+                    .and_then(|t| t.get("insecure").and_then(Value::as_bool))
+                    .or_else(|| val.get("skip-cert-verify").and_then(Value::as_bool))
+                    .unwrap_or(false),
                 pin_sha256: None,
                 reality,
                 obfs: None,
@@ -656,12 +756,13 @@ fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
                     service_name: tr_svc,
                 },
                 cipher: None,
-                raw_proxy_config: raw_proxy_config.clone(),
+                raw_proxy_config,
+                extra_params: None,
                 delay_ms: None,
                 raw_uri: None,
             })
         }
-        "hysteria2" => {
+        "hysteria2" | "hy2" => {
             let password = val.get("password").and_then(Value::as_str).unwrap_or("").to_string();
             let obfs = val.get("obfs").and_then(|o| {
                 if let Some(kind) = o.as_str() {
@@ -693,18 +794,27 @@ fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
                 id,
                 name,
                 group: group.to_string(),
+                sub_id: None,
                 country_code: country,
                 protocol: Protocol::Hysteria2,
                 server,
                 port,
-                mport: None,
+                mport: val
+                    .get("ports")
+                    .or_else(|| val.get("server_ports").and_then(Value::as_array).and_then(|_| None))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 credential: password,
                 flow: None,
                 tls: true,
                 sni,
                 alpn: vec!["h3".to_string()],
                 fingerprint: None,
-                skip_cert_verify: val.get("skip-cert-verify").and_then(Value::as_bool).unwrap_or(false),
+                skip_cert_verify: val
+                    .get("tls")
+                    .and_then(|t| t.get("insecure").and_then(Value::as_bool))
+                    .or_else(|| val.get("skip-cert-verify").and_then(Value::as_bool))
+                    .unwrap_or(false),
                 pin_sha256: val.get("fingerprint").and_then(Value::as_str).map(str::to_string),
                 reality: None,
                 obfs,
@@ -712,7 +822,8 @@ fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
                 down_mbps: val.get("down_mbps").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()),
                 transport: TransportParams::default(),
                 cipher: None,
-                raw_proxy_config: raw_proxy_config.clone(),
+                raw_proxy_config,
+                extra_params: None,
                 delay_ms: None,
                 raw_uri: None,
             })
@@ -729,6 +840,7 @@ fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
                 id,
                 name,
                 group: group.to_string(),
+                sub_id: None,
                 country_code: country,
                 protocol: Protocol::Trojan,
                 server,
@@ -740,7 +852,7 @@ fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
                 sni,
                 alpn: Vec::new(),
                 fingerprint: None,
-                skip_cert_verify: false,
+                skip_cert_verify: val.get("skip-cert-verify").and_then(Value::as_bool).unwrap_or(false),
                 pin_sha256: None,
                 reality: None,
                 obfs: None,
@@ -751,7 +863,8 @@ fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
                     ..Default::default()
                 },
                 cipher: None,
-                raw_proxy_config: raw_proxy_config.clone(),
+                raw_proxy_config,
+                extra_params: None,
                 delay_ms: None,
                 raw_uri: None,
             })
@@ -769,6 +882,7 @@ fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
                 id,
                 name,
                 group: group.to_string(),
+                sub_id: None,
                 country_code: country,
                 protocol: Protocol::Shadowsocks,
                 server,
@@ -792,6 +906,238 @@ fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
                 },
                 cipher: Some(method),
                 raw_proxy_config,
+                extra_params: None,
+                delay_ms: None,
+                raw_uri: None,
+            })
+        }
+        "tuic" => {
+            let uuid = val.get("uuid")?.as_str()?.trim().to_string();
+            let password = val.get("password").and_then(Value::as_str).unwrap_or("").to_string();
+            let sni = val
+                .get("sni")
+                .and_then(Value::as_str)
+                .or_else(|| val.get("tls").and_then(|t| t.get("server_name").and_then(Value::as_str)))
+                .map(str::to_string);
+            let id = stable_id("tuic", &format!("{server}:{port}:{uuid}:{name}"));
+            Some(ServerNode {
+                id,
+                name,
+                group: group.to_string(),
+                sub_id: None,
+                country_code: country,
+                protocol: Protocol::Tuic,
+                server,
+                port,
+                mport: None,
+                credential: uuid,
+                flow: None,
+                tls: true,
+                sni,
+                alpn: vec!["h3".to_string()],
+                fingerprint: None,
+                skip_cert_verify: val
+                    .get("tls")
+                    .and_then(|t| t.get("insecure").and_then(Value::as_bool))
+                    .or_else(|| val.get("skip-cert-verify").and_then(Value::as_bool))
+                    .unwrap_or(false),
+                pin_sha256: None,
+                reality: None,
+                obfs: None,
+                up_mbps: None,
+                down_mbps: None,
+                transport: TransportParams {
+                    network: "udp".to_string(),
+                    ..Default::default()
+                },
+                cipher: (!password.is_empty()).then_some(password),
+                raw_proxy_config,
+                extra_params: None,
+                delay_ms: None,
+                raw_uri: None,
+            })
+        }
+        "wireguard" | "wg" => {
+            let priv_k = val
+                .get("private-key")
+                .or_else(|| val.get("private_key"))
+                .and_then(Value::as_str)?
+                .trim()
+                .to_string();
+            let pub_k = val
+                .get("public-key")
+                .or_else(|| val.get("peer_public_key"))
+                .or_else(|| first_peer.and_then(|p| p.get("public_key")))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let mut extra = serde_json::Map::new();
+            if let Some(ip) = val
+                .get("ip")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    val.get("address")
+                        .or_else(|| val.get("local_address"))
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.first())
+                        .and_then(Value::as_str)
+                })
+            {
+                extra.insert("ip".into(), Value::String(ip.to_string()));
+            }
+            if let Some(mtu) = val.get("mtu").and_then(Value::as_u64) {
+                extra.insert("mtu".into(), Value::Number(mtu.into()));
+            }
+            let id = stable_id("wg", &format!("{server}:{port}:{pub_k}:{name}"));
+            Some(ServerNode {
+                id,
+                name,
+                group: group.to_string(),
+                sub_id: None,
+                country_code: country,
+                protocol: Protocol::WireGuard,
+                server,
+                port,
+                mport: None,
+                credential: priv_k,
+                flow: None,
+                tls: false,
+                sni: None,
+                alpn: Vec::new(),
+                fingerprint: None,
+                skip_cert_verify: false,
+                pin_sha256: None,
+                reality: (!pub_k.is_empty()).then(|| RealityParams {
+                    public_key: pub_k,
+                    short_id: String::new(),
+                    spider_x: None,
+                }),
+                obfs: None,
+                up_mbps: None,
+                down_mbps: None,
+                transport: TransportParams {
+                    network: "udp".to_string(),
+                    ..Default::default()
+                },
+                cipher: None,
+                raw_proxy_config,
+                extra_params: (!extra.is_empty()).then_some(extra),
+                delay_ms: None,
+                raw_uri: None,
+            })
+        }
+        "anytls" => {
+            let password = val.get("password").and_then(Value::as_str)?.to_string();
+            let sni = val
+                .get("sni")
+                .and_then(Value::as_str)
+                .or_else(|| val.get("tls").and_then(|t| t.get("server_name").and_then(Value::as_str)))
+                .map(str::to_string);
+            let id = stable_id("anytls", &format!("{server}:{port}:{password}:{name}"));
+            Some(ServerNode {
+                id,
+                name,
+                group: group.to_string(),
+                sub_id: None,
+                country_code: country,
+                protocol: Protocol::Anytls,
+                server,
+                port,
+                mport: None,
+                credential: password,
+                flow: None,
+                tls: true,
+                sni,
+                alpn: Vec::new(),
+                fingerprint: val.get("client-fingerprint").and_then(Value::as_str).map(str::to_string),
+                skip_cert_verify: val.get("skip-cert-verify").and_then(Value::as_bool).unwrap_or(false),
+                pin_sha256: None,
+                reality: None,
+                obfs: None,
+                up_mbps: None,
+                down_mbps: None,
+                transport: TransportParams {
+                    network: "tcp".to_string(),
+                    ..Default::default()
+                },
+                cipher: None,
+                raw_proxy_config,
+                extra_params: None,
+                delay_ms: None,
+                raw_uri: None,
+            })
+        }
+        "socks5" | "socks" => {
+            let username = val.get("username").and_then(Value::as_str).map(str::to_string);
+            let password = val.get("password").and_then(Value::as_str).unwrap_or("").to_string();
+            let id = stable_id("socks5", &format!("{server}:{port}:{name}"));
+            Some(ServerNode {
+                id,
+                name,
+                group: group.to_string(),
+                sub_id: None,
+                country_code: country,
+                protocol: Protocol::Socks5,
+                server,
+                port,
+                mport: None,
+                credential: password,
+                flow: username,
+                tls: val.get("tls").and_then(Value::as_bool).unwrap_or(false),
+                sni: None,
+                alpn: Vec::new(),
+                fingerprint: None,
+                skip_cert_verify: false,
+                pin_sha256: None,
+                reality: None,
+                obfs: None,
+                up_mbps: None,
+                down_mbps: None,
+                transport: TransportParams {
+                    network: "tcp".to_string(),
+                    ..Default::default()
+                },
+                cipher: None,
+                raw_proxy_config,
+                extra_params: None,
+                delay_ms: None,
+                raw_uri: None,
+            })
+        }
+        "http" => {
+            let username = val.get("username").and_then(Value::as_str).map(str::to_string);
+            let password = val.get("password").and_then(Value::as_str).unwrap_or("").to_string();
+            let id = stable_id("http", &format!("{server}:{port}:{name}"));
+            Some(ServerNode {
+                id,
+                name,
+                group: group.to_string(),
+                sub_id: None,
+                country_code: country,
+                protocol: Protocol::Http,
+                server,
+                port,
+                mport: None,
+                credential: password,
+                flow: username,
+                tls: val.get("tls").and_then(Value::as_bool).unwrap_or(false),
+                sni: val.get("sni").and_then(Value::as_str).map(str::to_string),
+                alpn: Vec::new(),
+                fingerprint: None,
+                skip_cert_verify: false,
+                pin_sha256: None,
+                reality: None,
+                obfs: None,
+                up_mbps: None,
+                down_mbps: None,
+                transport: TransportParams {
+                    network: "tcp".to_string(),
+                    ..Default::default()
+                },
+                cipher: None,
+                raw_proxy_config,
+                extra_params: None,
                 delay_ms: None,
                 raw_uri: None,
             })
@@ -800,7 +1146,8 @@ fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
     }
 }
 
-/// Parses a single `vless://`, `hysteria2://`, `hy2://`, `trojan://`, or `ss://` URI.
+/// Parses a single proxy URI (`vless://`, `hysteria2://`/`hy2://`, `trojan://`, `ss://`, `tuic://`,
+/// `wireguard://`/`wg://`, `anytls://`, `socks5://`/`socks://`, or authenticated `http://user:pass@host:port`).
 pub fn parse_uri(raw: &str, group: &str) -> Option<ServerNode> {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -812,6 +1159,16 @@ pub fn parse_uri(raw: &str, group: &str) -> Option<ServerNode> {
         parse_trojan_uri(trimmed, group)
     } else if lower.starts_with("ss://") {
         parse_ss_uri(trimmed, group)
+    } else if lower.starts_with("tuic://") {
+        parse_tuic_uri(trimmed, group)
+    } else if lower.starts_with("wireguard://") || lower.starts_with("wg://") {
+        parse_wireguard_uri(trimmed, group)
+    } else if lower.starts_with("anytls://") {
+        parse_anytls_uri(trimmed, group)
+    } else if lower.starts_with("socks5://") || lower.starts_with("socks://") {
+        parse_socks_uri(trimmed, group)
+    } else if (lower.starts_with("http://") || lower.starts_with("https://")) && trimmed.contains('@') {
+        parse_http_proxy_uri(trimmed, group)
     } else {
         None
     }
@@ -870,6 +1227,7 @@ fn parse_vless_uri(raw: &str, group: &str) -> Option<ServerNode> {
         id,
         name,
         group: group.to_string(),
+        sub_id: None,
         country_code,
         protocol: Protocol::Vless,
         server,
@@ -890,6 +1248,7 @@ fn parse_vless_uri(raw: &str, group: &str) -> Option<ServerNode> {
         transport,
         cipher: None,
         raw_proxy_config: None,
+        extra_params: None,
         delay_ms: None,
         raw_uri: Some(raw.to_string()),
     })
@@ -897,8 +1256,11 @@ fn parse_vless_uri(raw: &str, group: &str) -> Option<ServerNode> {
 
 fn parse_hy2_uri(raw: &str, group: &str) -> Option<ServerNode> {
     // Normalize `hy2://` -> `hysteria2://` for standard `url::Url` parsing.
-    let normalized = if raw.len() >= 6 && raw[..6].eq_ignore_ascii_case("hy2://") {
-        format!("hysteria2://{}", &raw[6..])
+    let normalized = if raw
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("hy2://"))
+    {
+        format!("hysteria2://{}", raw.get(6..).unwrap_or(""))
     } else {
         raw.to_string()
     };
@@ -948,6 +1310,7 @@ fn parse_hy2_uri(raw: &str, group: &str) -> Option<ServerNode> {
         id,
         name,
         group: group.to_string(),
+        sub_id: None,
         country_code,
         protocol: Protocol::Hysteria2,
         server,
@@ -971,6 +1334,7 @@ fn parse_hy2_uri(raw: &str, group: &str) -> Option<ServerNode> {
         },
         cipher: None,
         raw_proxy_config: None,
+        extra_params: None,
         delay_ms: None,
         raw_uri: Some(raw.to_string()),
     })
@@ -1015,6 +1379,7 @@ fn parse_trojan_uri(raw: &str, group: &str) -> Option<ServerNode> {
         id,
         name,
         group: group.to_string(),
+        sub_id: None,
         country_code,
         protocol: Protocol::Trojan,
         server,
@@ -1035,14 +1400,18 @@ fn parse_trojan_uri(raw: &str, group: &str) -> Option<ServerNode> {
         transport,
         cipher: None,
         raw_proxy_config: None,
+        extra_params: None,
         delay_ms: None,
         raw_uri: Some(raw.to_string()),
     })
 }
 
 fn parse_ss_uri(raw: &str, group: &str) -> Option<ServerNode> {
-    let rest = if raw.len() >= 5 && raw[..5].eq_ignore_ascii_case("ss://") {
-        &raw[5..]
+    let rest = if raw
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("ss://"))
+    {
+        raw.get(5..)?
     } else {
         return None;
     };
@@ -1092,6 +1461,7 @@ fn parse_ss_uri(raw: &str, group: &str) -> Option<ServerNode> {
         id,
         name,
         group: group.to_string(),
+        sub_id: None,
         country_code,
         protocol: Protocol::Shadowsocks,
         server,
@@ -1115,6 +1485,303 @@ fn parse_ss_uri(raw: &str, group: &str) -> Option<ServerNode> {
         },
         cipher: Some(method),
         raw_proxy_config: None,
+        extra_params: None,
+        delay_ms: None,
+        raw_uri: Some(raw.to_string()),
+    })
+}
+
+fn parse_tuic_uri(raw: &str, group: &str) -> Option<ServerNode> {
+    let url = Url::parse(raw).ok()?;
+    let server = url.host_str()?.trim_matches(['[', ']']).to_string();
+    let port = url.port().unwrap_or(443);
+    let uuid = percent_decode_str(url.username());
+    if uuid.is_empty() {
+        return None;
+    }
+    let password = url.password().map(percent_decode_str).unwrap_or_default();
+    let q = query_map(&url);
+    let raw_name = decode_fragment(&url).unwrap_or_else(|| format!("{server}:{port}"));
+    let country_code = detect_country_code(&raw_name);
+    let name = crate::clean_node_display_name(&raw_name, country_code.as_deref());
+    let sni = q.get("sni").filter(|s| !s.is_empty()).cloned();
+    let alpn = q
+        .get("alpn")
+        .map(|a| a.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+        .unwrap_or_else(|| vec!["h3".to_string()]);
+    let skip_cert_verify = q
+        .get("allowinsecure")
+        .or_else(|| q.get("allow_insecure"))
+        .or_else(|| q.get("insecure"))
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let mut extra = serde_json::Map::new();
+    if let Some(cc) = q.get("congestion_control").filter(|s| !s.is_empty()) {
+        extra.insert("congestion-controller".into(), Value::String(cc.clone()));
+    }
+    if let Some(udp_mode) = q.get("udp_relay_mode").filter(|s| !s.is_empty()) {
+        extra.insert("udp-relay-mode".into(), Value::String(udp_mode.clone()));
+    }
+    let id = stable_id("tuic", &format!("{server}:{port}:{uuid}:{name}"));
+
+    Some(ServerNode {
+        id,
+        name,
+        group: group.to_string(),
+        sub_id: None,
+        country_code,
+        protocol: Protocol::Tuic,
+        server,
+        port,
+        mport: None,
+        credential: uuid,
+        flow: None,
+        tls: true,
+        sni,
+        alpn,
+        fingerprint: None,
+        skip_cert_verify,
+        pin_sha256: None,
+        reality: None,
+        obfs: None,
+        up_mbps: None,
+        down_mbps: None,
+        transport: TransportParams {
+            network: "udp".to_string(),
+            ..Default::default()
+        },
+        cipher: (!password.is_empty()).then_some(password),
+        raw_proxy_config: None,
+        extra_params: (!extra.is_empty()).then_some(extra),
+        delay_ms: None,
+        raw_uri: Some(raw.to_string()),
+    })
+}
+
+fn parse_wireguard_uri(raw: &str, group: &str) -> Option<ServerNode> {
+    let normalized = if raw
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("wg://"))
+    {
+        format!("wireguard://{}", raw.get(5..).unwrap_or(""))
+    } else {
+        raw.to_string()
+    };
+    let url = Url::parse(&normalized).ok()?;
+    let server = url.host_str()?.trim_matches(['[', ']']).to_string();
+    let port = url.port().unwrap_or(51820);
+    let priv_k = percent_decode_str(url.username());
+    if priv_k.is_empty() {
+        return None;
+    }
+    let q = query_map(&url);
+    let pub_k = q
+        .get("publickey")
+        .or_else(|| q.get("public-key"))
+        .or_else(|| q.get("pk"))
+        .cloned()
+        .unwrap_or_default();
+    let raw_name = decode_fragment(&url).unwrap_or_else(|| format!("{server}:{port}"));
+    let country_code = detect_country_code(&raw_name);
+    let name = crate::clean_node_display_name(&raw_name, country_code.as_deref());
+
+    let mut extra = serde_json::Map::new();
+    if let Some(ip) = q.get("address").or_else(|| q.get("ip")).filter(|s| !s.is_empty()) {
+        let first_ip = ip.split(',').next().unwrap_or(ip).trim();
+        extra.insert("ip".into(), Value::String(first_ip.to_string()));
+    }
+    if let Some(mtu) = q.get("mtu").and_then(|m| m.parse::<u64>().ok()) {
+        extra.insert("mtu".into(), Value::Number(mtu.into()));
+    }
+    if let Some(res) = q.get("reserved").filter(|s| !s.is_empty()) {
+        let nums: Vec<Value> = res
+            .split(',')
+            .filter_map(|n| n.trim().parse::<u64>().ok())
+            .map(|n| Value::Number(n.into()))
+            .collect();
+        if !nums.is_empty() {
+            extra.insert("reserved".into(), Value::Array(nums));
+        }
+    }
+
+    let id = stable_id("wg", &format!("{server}:{port}:{pub_k}:{name}"));
+    Some(ServerNode {
+        id,
+        name,
+        group: group.to_string(),
+        sub_id: None,
+        country_code,
+        protocol: Protocol::WireGuard,
+        server,
+        port,
+        mport: None,
+        credential: priv_k,
+        flow: None,
+        tls: false,
+        sni: None,
+        alpn: Vec::new(),
+        fingerprint: None,
+        skip_cert_verify: false,
+        pin_sha256: None,
+        reality: (!pub_k.is_empty()).then(|| RealityParams {
+            public_key: pub_k,
+            short_id: String::new(),
+            spider_x: None,
+        }),
+        obfs: None,
+        up_mbps: None,
+        down_mbps: None,
+        transport: TransportParams {
+            network: "udp".to_string(),
+            ..Default::default()
+        },
+        cipher: None,
+        raw_proxy_config: None,
+        extra_params: (!extra.is_empty()).then_some(extra),
+        delay_ms: None,
+        raw_uri: Some(raw.to_string()),
+    })
+}
+
+fn parse_anytls_uri(raw: &str, group: &str) -> Option<ServerNode> {
+    let url = Url::parse(raw).ok()?;
+    let server = url.host_str()?.trim_matches(['[', ']']).to_string();
+    let port = url.port().unwrap_or(443);
+    let password = percent_decode_str(url.username());
+    if password.is_empty() {
+        return None;
+    }
+    let q = query_map(&url);
+    let raw_name = decode_fragment(&url).unwrap_or_else(|| format!("{server}:{port}"));
+    let country_code = detect_country_code(&raw_name);
+    let name = crate::clean_node_display_name(&raw_name, country_code.as_deref());
+    let sni = q.get("sni").filter(|s| !s.is_empty()).cloned();
+    let fp = q.get("fp").filter(|s| !s.is_empty()).cloned();
+    let skip_cert_verify = q
+        .get("insecure")
+        .or_else(|| q.get("allowinsecure"))
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let id = stable_id("anytls", &format!("{server}:{port}:{password}:{name}"));
+
+    Some(ServerNode {
+        id,
+        name,
+        group: group.to_string(),
+        sub_id: None,
+        country_code,
+        protocol: Protocol::Anytls,
+        server,
+        port,
+        mport: None,
+        credential: password,
+        flow: None,
+        tls: true,
+        sni,
+        alpn: Vec::new(),
+        fingerprint: fp,
+        skip_cert_verify,
+        pin_sha256: None,
+        reality: None,
+        obfs: None,
+        up_mbps: None,
+        down_mbps: None,
+        transport: TransportParams {
+            network: "tcp".to_string(),
+            ..Default::default()
+        },
+        cipher: None,
+        raw_proxy_config: None,
+        extra_params: None,
+        delay_ms: None,
+        raw_uri: Some(raw.to_string()),
+    })
+}
+
+fn parse_socks_uri(raw: &str, group: &str) -> Option<ServerNode> {
+    let url = Url::parse(raw).ok()?;
+    let server = url.host_str()?.trim_matches(['[', ']']).to_string();
+    let port = url.port().unwrap_or(1080);
+    let username = (!url.username().is_empty()).then(|| percent_decode_str(url.username()));
+    let password = url.password().map(percent_decode_str).unwrap_or_default();
+    let raw_name = decode_fragment(&url).unwrap_or_else(|| format!("{server}:{port}"));
+    let country_code = detect_country_code(&raw_name);
+    let name = crate::clean_node_display_name(&raw_name, country_code.as_deref());
+    let id = stable_id("socks5", &format!("{server}:{port}:{name}"));
+
+    Some(ServerNode {
+        id,
+        name,
+        group: group.to_string(),
+        sub_id: None,
+        country_code,
+        protocol: Protocol::Socks5,
+        server,
+        port,
+        mport: None,
+        credential: password,
+        flow: username,
+        tls: false,
+        sni: None,
+        alpn: Vec::new(),
+        fingerprint: None,
+        skip_cert_verify: false,
+        pin_sha256: None,
+        reality: None,
+        obfs: None,
+        up_mbps: None,
+        down_mbps: None,
+        transport: TransportParams {
+            network: "tcp".to_string(),
+            ..Default::default()
+        },
+        cipher: None,
+        raw_proxy_config: None,
+        extra_params: None,
+        delay_ms: None,
+        raw_uri: Some(raw.to_string()),
+    })
+}
+
+fn parse_http_proxy_uri(raw: &str, group: &str) -> Option<ServerNode> {
+    let url = Url::parse(raw).ok()?;
+    let server = url.host_str()?.trim_matches(['[', ']']).to_string();
+    let is_https = url.scheme().eq_ignore_ascii_case("https");
+    let port = url.port().unwrap_or(if is_https { 443 } else { 8080 });
+    let username = (!url.username().is_empty()).then(|| percent_decode_str(url.username()));
+    let password = url.password().map(percent_decode_str).unwrap_or_default();
+    let raw_name = decode_fragment(&url).unwrap_or_else(|| format!("{server}:{port}"));
+    let country_code = detect_country_code(&raw_name);
+    let name = crate::clean_node_display_name(&raw_name, country_code.as_deref());
+    let id = stable_id("http", &format!("{server}:{port}:{name}"));
+
+    Some(ServerNode {
+        id,
+        name,
+        group: group.to_string(),
+        sub_id: None,
+        country_code,
+        protocol: Protocol::Http,
+        server,
+        port,
+        mport: None,
+        credential: password,
+        flow: username,
+        tls: is_https,
+        sni: None,
+        alpn: Vec::new(),
+        fingerprint: None,
+        skip_cert_verify: false,
+        pin_sha256: None,
+        reality: None,
+        obfs: None,
+        up_mbps: None,
+        down_mbps: None,
+        transport: TransportParams {
+            network: "tcp".to_string(),
+            ..Default::default()
+        },
+        cipher: None,
+        raw_proxy_config: None,
+        extra_params: None,
         delay_ms: None,
         raw_uri: Some(raw.to_string()),
     })
@@ -1459,5 +2126,31 @@ proxy-groups:
         assert_eq!(fi.country_code.as_deref(), Some("FI"));
         assert_eq!(fi.name, "Helsinki XHTTP Remontyash");
         assert!(!fi.name.chars().any(|c| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)));
+    }
+
+    #[test]
+    fn parses_tuic_wireguard_anytls_socks5_singbox_and_skips_vmess() {
+        let raw = concat!(
+            "vmess://eyJhZGQiOiIxLjEuMS4xIiwicG9ydCI6NDQzfQ==\n",
+            "tuic://11111111-2222-3333-4444-555555555555:pw@tuic.ex.com:8443?sni=tuic.ex.com&alpn=h3&congestion_control=bbr#DE-TUIC\n",
+            "wg://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=@wg.ex.com:51820?publickey=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=&address=10.0.0.2/32&mtu=1420#FI-WG\n",
+            "anytls://secret@any.ex.com:443?sni=any.ex.com#SE-AnyTLS\n",
+            "socks5://user:pass@sk.ex.com:1080#NL-Socks\n"
+        );
+        let nodes = parse_subscription_payload(raw, "MixedPanel");
+        assert_eq!(nodes.len(), 4);
+        assert_eq!(nodes[0].protocol, Protocol::Tuic);
+        assert_eq!(nodes[1].protocol, Protocol::WireGuard);
+        assert_eq!(nodes[2].protocol, Protocol::Anytls);
+        assert_eq!(nodes[3].protocol, Protocol::Socks5);
+
+        let sb_json = r#"{"outbounds":[
+            {"type":"vmess","tag":"skip-me","server":"9.9.9.9","server_port":443,"uuid":"11111111-2222-3333-4444-555555555555"},
+            {"type":"vless","tag":"US-SB","server":"sb.ex.com","server_port":443,"uuid":"11111111-2222-3333-4444-555555555555","tls":{"enabled":true,"server_name":"sb.ex.com"}}
+        ]}"#;
+        let sb_nodes = parse_subscription_payload(sb_json, "SingBox");
+        assert_eq!(sb_nodes.len(), 1);
+        assert_eq!(sb_nodes[0].protocol, Protocol::Vless);
+        assert!(sb_nodes[0].raw_proxy_config.is_none());
     }
 }

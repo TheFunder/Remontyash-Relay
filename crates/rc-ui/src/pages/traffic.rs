@@ -4,7 +4,7 @@ use rc_core::UiSnapshot;
 use crate::icons::{IconKind, paint_icon};
 use crate::theme::{ThemePalette, font_body, font_body_sb, font_display, font_mono};
 use crate::widgets::{
-    format_bytes, format_rate, frosted_card, nested_card, odometer_text, smooth_progress_bar,
+    format_bytes, format_rate, frosted_card, nested_card, smooth_progress_bar, smooth_u64,
 };
 
 pub fn render(ui: &mut Ui, theme: &ThemePalette, snap: &UiSnapshot) {
@@ -35,14 +35,12 @@ pub fn render(ui: &mut Ui, theme: &ThemePalette, snap: &UiSnapshot) {
                         );
                     });
                     ui.add_space(6.0);
-                    let txt = format_rate(snap.download_bps);
-                    odometer_text(
-                        ui,
-                        Id::new("tr-down"),
-                        &txt,
-                        snap.download_bps,
-                        font_mono(18.0),
-                        theme.accent,
+                    let down_smooth =
+                        smooth_u64(ui.ctx(), Id::new("tr-down"), snap.download_bps, 9.5);
+                    ui.label(
+                        RichText::new(format_rate(down_smooth))
+                            .font(font_mono(18.0))
+                            .color(theme.accent),
                     );
                     ui.add_space(8.0);
                     smooth_progress_bar(
@@ -69,14 +67,12 @@ pub fn render(ui: &mut Ui, theme: &ThemePalette, snap: &UiSnapshot) {
                         );
                     });
                     ui.add_space(6.0);
-                    let txt = format_rate(snap.upload_bps);
-                    odometer_text(
-                        ui,
-                        Id::new("tr-up"),
-                        &txt,
-                        snap.upload_bps,
-                        font_mono(18.0),
-                        theme.text_primary,
+                    let up_smooth =
+                        smooth_u64(ui.ctx(), Id::new("tr-up"), snap.upload_bps, 9.5);
+                    ui.label(
+                        RichText::new(format_rate(up_smooth))
+                            .font(font_mono(18.0))
+                            .color(theme.text_primary),
                     );
                     ui.add_space(8.0);
                     smooth_progress_bar(
@@ -104,14 +100,11 @@ pub fn render(ui: &mut Ui, theme: &ThemePalette, snap: &UiSnapshot) {
                     });
                     ui.add_space(6.0);
                     let total = snap.session_down.saturating_add(snap.session_up);
-                    let txt = format_bytes(total);
-                    odometer_text(
-                        ui,
-                        Id::new("tr-ses"),
-                        &txt,
-                        total,
-                        font_mono(18.0),
-                        theme.text_primary,
+                    let total_smooth = smooth_u64(ui.ctx(), Id::new("tr-ses"), total, 9.5);
+                    ui.label(
+                        RichText::new(format_bytes(total_smooth))
+                            .font(font_mono(18.0))
+                            .color(theme.text_primary),
                     );
                     ui.add_space(8.0);
                     ui.label(
@@ -131,15 +124,18 @@ pub fn render(ui: &mut Ui, theme: &ThemePalette, snap: &UiSnapshot) {
 
         frosted_card(ui, theme, 22.0, 18, |ui| {
             ui.label(
-                RichText::new(format!("АКТИВНЫЕ ПРОЦЕССЫ ({})", snap.app_traffic.len()))
-                    .font(font_mono(11.0))
-                    .color(theme.text_muted),
+                RichText::new(format!(
+                    "ТРАФИК ПРОЦЕССОВ ЗА СЕССИЮ ({})",
+                    snap.app_traffic.len()
+                ))
+                .font(font_mono(11.0))
+                .color(theme.text_muted),
             );
             ui.add_space(10.0);
 
             if snap.app_traffic.is_empty() {
                 ui.label(
-                    RichText::new("Активных соединений приложений сейчас нет.")
+                    RichText::new("Трафик приложений за текущую сессию пока не зафиксирован.")
                         .font(font_body(13.5))
                         .color(theme.text_secondary),
                 );
@@ -154,6 +150,12 @@ pub fn render(ui: &mut Ui, theme: &ThemePalette, snap: &UiSnapshot) {
 
                 for (i, row) in snap.app_traffic.iter().enumerate() {
                     let row_total = row.down_bytes.saturating_add(row.up_bytes);
+                    let smooth_total = smooth_u64(
+                        ui.ctx(),
+                        Id::new(("app-tr-val", row.process_name.as_str())),
+                        row_total,
+                        10.0,
+                    );
                     nested_card(ui, theme, 14.0, 12, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
@@ -161,26 +163,27 @@ pub fn render(ui: &mut Ui, theme: &ThemePalette, snap: &UiSnapshot) {
                                     .font(font_body_sb(13.5))
                                     .color(theme.text_primary),
                             );
+                            let badge_txt = if row.active_connections > 0 {
+                                format!("{} соед.", row.active_connections)
+                            } else {
+                                "за сессию".to_string()
+                            };
                             egui::Frame::NONE
                                 .fill(theme.item_surface)
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(egui::Margin::symmetric(6, 2))
                                 .show(ui, |ui| {
                                     ui.label(
-                                        RichText::new(format!("{} соед.", row.active_connections))
+                                        RichText::new(badge_txt)
                                             .font(font_mono(10.5))
                                             .color(theme.text_muted),
                                     );
                                 });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let txt = format_bytes(row_total);
-                                odometer_text(
-                                    ui,
-                                    Id::new(("app-tr-odo", i)),
-                                    &txt,
-                                    row_total,
-                                    font_mono(12.5),
-                                    theme.text_secondary,
+                                ui.label(
+                                    RichText::new(format_bytes(smooth_total))
+                                        .font(font_mono(12.5))
+                                        .color(theme.text_secondary),
                                 );
                             });
                         });

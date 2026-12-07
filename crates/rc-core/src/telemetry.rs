@@ -1,10 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
-use crate::{APP_VERSION, AppTrafficRow, GITHUB_REPO, UpdateInfo};
+use crate::{APP_VERSION, AppTrafficRow, GITHUB_REPO, UpdateInfo, paths};
 
 #[derive(Debug, Deserialize)]
 struct ClashConnectionsResp {
@@ -19,6 +21,8 @@ struct ClashConnectionsResp {
 #[derive(Debug, Deserialize)]
 struct ClashConnection {
     #[serde(default)]
+    id: String,
+    #[serde(default)]
     download: u64,
     #[serde(default)]
     upload: u64,
@@ -31,6 +35,10 @@ struct ClashMetadata {
     process: String,
     #[serde(rename = "processPath", default)]
     process_path: String,
+    #[serde(rename = "sourceIP", default)]
+    source_ip: String,
+    #[serde(rename = "type", default)]
+    conn_type: String,
 }
 
 #[derive(Default)]
@@ -38,6 +46,10 @@ pub struct TelemetryState {
     prev_down: u64,
     prev_up: u64,
     prev_at: Option<Instant>,
+    /// Tracks `(process_name, last_download, last_upload)` per live Citrus connection ID.
+    seen_conns: HashMap<String, (String, u64, u64)>,
+    /// Cumulative session `(download_bytes, upload_bytes)` per resolved process name so closed connections never vanish.
+    cumulative_apps: HashMap<String, (u64, u64)>,
 }
 
 pub struct TelemetrySample {
@@ -48,11 +60,105 @@ pub struct TelemetrySample {
     pub app_traffic: Vec<AppTrafficRow>,
 }
 
+fn resolve_conn_process_name(meta: Option<&ClashMetadata>) -> String {
+    let Some(m) = meta else {
+        return "Фоновые службы".to_string();
+    };
+    let proc_clean = m.process.trim();
+    if !proc_clean.is_empty() {
+        return proc_clean.to_string();
+    }
+    let path_clean = m.process_path.trim();
+    if !path_clean.is_empty() {
+        if let Some(fname) = std::path::Path::new(path_clean)
+            .file_name()
+            .and_then(|s| s.to_str())
+        {
+            if !fname.is_empty() {
+                return fname.to_string();
+            }
+        }
+    }
+    if !m.conn_type.trim().is_empty() {
+        format!("Сеть ({})", m.conn_type.trim())
+    } else if !m.source_ip.trim().is_empty() {
+        m.source_ip.trim().to_string()
+    } else {
+        "Фоновые службы".to_string()
+    }
+}
+
 impl TelemetryState {
     pub fn reset(&mut self) {
         self.prev_down = 0;
         self.prev_up = 0;
         self.prev_at = None;
+        self.seen_conns.clear();
+        self.cumulative_apps.clear();
+    }
+
+    fn ingest_connections(&mut self, connections: &[ClashConnection]) -> Vec<AppTrafficRow> {
+        let mut live_ids = HashSet::with_capacity(connections.len());
+        let mut active_counts: HashMap<String, usize> = HashMap::new();
+
+        for (idx, conn) in connections.iter().enumerate() {
+            let name = resolve_conn_process_name(conn.metadata.as_ref());
+            *active_counts.entry(name.clone()).or_insert(0) += 1;
+
+            let cid = if conn.id.is_empty() {
+                format!("anon-{idx}-{name}")
+            } else {
+                conn.id.clone()
+            };
+            live_ids.insert(cid.clone());
+
+            let (d_delta, u_delta) = match self.seen_conns.get_mut(&cid) {
+                Some((_, last_d, last_u)) => {
+                    let dd = conn.download.saturating_sub(*last_d);
+                    let du = conn.upload.saturating_sub(*last_u);
+                    *last_d = conn.download;
+                    *last_u = conn.upload;
+                    (dd, du)
+                }
+                None => {
+                    self.seen_conns
+                        .insert(cid, (name.clone(), conn.download, conn.upload));
+                    (conn.download, conn.upload)
+                }
+            };
+
+            let tot = self.cumulative_apps.entry(name).or_insert((0, 0));
+            tot.0 = tot.0.saturating_add(d_delta);
+            tot.1 = tot.1.saturating_add(u_delta);
+        }
+
+        self.seen_conns.retain(|k, _| live_ids.contains(k));
+
+        let mut app_traffic: Vec<AppTrafficRow> = self
+            .cumulative_apps
+            .iter()
+            .filter_map(|(process_name, &(down_bytes, up_bytes))| {
+                let active_connections = active_counts.get(process_name).copied().unwrap_or(0);
+                if down_bytes == 0 && up_bytes == 0 && active_connections == 0 {
+                    return None;
+                }
+                Some(AppTrafficRow {
+                    process_name: process_name.clone(),
+                    active_connections,
+                    down_bytes,
+                    up_bytes,
+                })
+            })
+            .collect();
+
+        app_traffic.sort_by(|a, b| {
+            (b.down_bytes + b.up_bytes)
+                .cmp(&(a.down_bytes + a.up_bytes))
+                .then_with(|| b.active_connections.cmp(&a.active_connections))
+                .then_with(|| a.process_name.cmp(&b.process_name))
+        });
+        app_traffic.truncate(24);
+        app_traffic
     }
 
     pub async fn poll(
@@ -87,46 +193,8 @@ impl TelemetryState {
         self.prev_up = data.upload_total;
         self.prev_at = Some(now);
 
-        let mut by_app: HashMap<String, (usize, u64, u64)> = HashMap::new();
-        for conn in data.connections.unwrap_or_default() {
-            let name = conn
-                .metadata
-                .as_ref()
-                .and_then(|m| {
-                    if !m.process.trim().is_empty() {
-                        Some(m.process.trim().to_string())
-                    } else if !m.process_path.trim().is_empty() {
-                        std::path::Path::new(&m.process_path)
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .map(str::to_string)
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or_else(|| "System".to_string());
-
-            let entry = by_app.entry(name).or_insert((0, 0, 0));
-            entry.0 += 1;
-            entry.1 = entry.1.saturating_add(conn.download);
-            entry.2 = entry.2.saturating_add(conn.upload);
-        }
-
-        let mut app_traffic: Vec<AppTrafficRow> = by_app
-            .into_iter()
-            .map(|(process_name, (active_connections, down_bytes, up_bytes))| AppTrafficRow {
-                process_name,
-                active_connections,
-                down_bytes,
-                up_bytes,
-            })
-            .collect();
-        app_traffic.sort_by(|a, b| {
-            (b.down_bytes + b.up_bytes)
-                .cmp(&(a.down_bytes + a.up_bytes))
-                .then_with(|| a.process_name.cmp(&b.process_name))
-        });
-        app_traffic.truncate(16);
+        let conns = data.connections.unwrap_or_default();
+        let app_traffic = self.ingest_connections(&conns);
 
         Some(TelemetrySample {
             download_bps: down_bps,
@@ -318,4 +386,157 @@ fn parse_semver(tag: &str) -> (u32, u32, u32) {
         parts.next().unwrap_or(0),
         parts.next().unwrap_or(0),
     )
+}
+
+/// Streams a release installer `.exe` to `%APPDATA%\RemontyashConnect\runtime\updates\`,
+/// reporting `(downloaded_bytes, total_bytes)` progress and validating the PE header (`MZ`).
+pub async fn download_update_installer<F>(
+    client: &reqwest::Client,
+    tag: &str,
+    url: &str,
+    mut on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(u64, u64),
+{
+    let updates_dir = paths::runtime_dir().join("updates");
+    tokio::fs::create_dir_all(&updates_dir)
+        .await
+        .map_err(|e| format!("Не удалось создать папку обновлений: {e}"))?;
+
+    let safe_tag: String = tag
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+        .collect();
+    let final_path = updates_dir.join(format!("RemontyashRelay-{safe_tag}-Setup.exe"));
+    let part_path = updates_dir.join(format!("RemontyashRelay-{safe_tag}-Setup.exe.part"));
+
+    // Reuse cached verified download if already downloaded for this tag
+    if let Ok(meta) = tokio::fs::metadata(&final_path).await {
+        if meta.len() > 1_000_000 {
+            if let Ok(hdr) = tokio::fs::read(&final_path).await {
+                if hdr.starts_with(b"MZ") {
+                    on_progress(meta.len(), meta.len());
+                    return Ok(final_path);
+                }
+            }
+        }
+    }
+
+    let mut resp = client
+        .get(url)
+        .header("User-Agent", format!("RemontyashRelay/{APP_VERSION}"))
+        .timeout(Duration::from_secs(300))
+        .send()
+        .await
+        .map_err(|_| "Не удалось скачать установщик обновления.".to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Ошибка загрузки обновления (HTTP {}).",
+            resp.status().as_u16()
+        ));
+    }
+
+    let total = resp.content_length().unwrap_or(0);
+    let mut file = tokio::fs::File::create(&part_path)
+        .await
+        .map_err(|e| format!("Ошибка записи файла обновления: {e}"))?;
+
+    let mut downloaded: u64 = 0;
+    let mut last_emit = Instant::now();
+    let mut header_ok = false;
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| "Обрыв загрузки установщика обновления.".to_string())?
+    {
+        if downloaded == 0 {
+            header_ok = chunk.len() >= 2 && &chunk[..2] == b"MZ";
+        }
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| format!("Ошибка записи установщика: {e}"))?;
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if last_emit.elapsed() >= Duration::from_millis(120) {
+            on_progress(downloaded, total.max(downloaded));
+            last_emit = Instant::now();
+        }
+    }
+
+    file.flush()
+        .await
+        .map_err(|e| format!("Ошибка сохранения установщика: {e}"))?;
+    drop(file);
+
+    if !header_ok || downloaded < 1_000_000 {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err("Скачанный файл обновления повреждён или неполный.".to_string());
+    }
+
+    let _ = tokio::fs::remove_file(&final_path).await;
+    tokio::fs::rename(&part_path, &final_path)
+        .await
+        .map_err(|e| format!("Не удалось сохранить установщик: {e}"))?;
+    on_progress(downloaded, downloaded);
+    Ok(final_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accumulates_closed_connections_and_resolves_real_processes() {
+        let mut t = TelemetryState::default();
+        let c1 = vec![
+            ClashConnection {
+                id: "id-chrome-1".into(),
+                download: 5_000_000,
+                upload: 120_000,
+                metadata: Some(ClashMetadata {
+                    process: "chrome.exe".into(),
+                    process_path: String::new(),
+                    source_ip: "198.18.0.1".into(),
+                    conn_type: "TUN".into(),
+                }),
+            },
+            ClashConnection {
+                id: "id-tg-1".into(),
+                download: 2_000_000,
+                upload: 50_000,
+                metadata: Some(ClashMetadata {
+                    process: String::new(),
+                    process_path: r"C:\Users\User\AppData\Roaming\Telegram Desktop\Telegram.exe".into(),
+                    source_ip: "198.18.0.1".into(),
+                    conn_type: "TUN".into(),
+                }),
+            },
+        ];
+        let rows1 = t.ingest_connections(&c1);
+        assert_eq!(rows1[0].process_name, "chrome.exe");
+        assert_eq!(rows1[0].down_bytes, 5_000_000);
+        assert_eq!(rows1[1].process_name, "Telegram.exe");
+        assert_eq!(rows1[1].down_bytes, 2_000_000);
+
+        // Chrome closes id-chrome-1 and opens id-chrome-2: total must retain 5_000_000 + new 3_000_000!
+        let c2 = vec![ClashConnection {
+            id: "id-chrome-2".into(),
+            download: 3_000_000,
+            upload: 80_000,
+            metadata: Some(ClashMetadata {
+                process: "chrome.exe".into(),
+                process_path: String::new(),
+                source_ip: "198.18.0.1".into(),
+                conn_type: "TUN".into(),
+            }),
+        }];
+        let rows2 = t.ingest_connections(&c2);
+        let chrome = rows2.iter().find(|r| r.process_name == "chrome.exe").unwrap();
+        let tg = rows2.iter().find(|r| r.process_name == "Telegram.exe").unwrap();
+        assert_eq!(chrome.down_bytes, 8_000_000);
+        assert_eq!(chrome.active_connections, 1);
+        assert_eq!(tg.down_bytes, 2_000_000);
+        assert_eq!(tg.active_connections, 0);
+    }
 }

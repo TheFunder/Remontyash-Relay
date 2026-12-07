@@ -16,10 +16,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, Id, Layout, Rect, ResizeDirection, Sense,
-    Shadow, Stroke, Ui, ViewportCommand, pos2, vec2,
+    Shadow, Shape, Stroke, Ui, ViewportCommand, pos2, vec2,
 };
 use parking_lot::RwLock;
-use rc_core::{ConnectionState, UiAction, UiSnapshot};
+use rc_core::{APP_VERSION, ConnectionState, UiAction, UiSnapshot, UpdateState};
 
 use crate::backdrop::BackdropRenderer;
 use crate::icons::{IconKind, brand_logo_texture, paint_icon};
@@ -66,13 +66,19 @@ pub struct RemontyashApp {
     servers_state: ServersPageState,
     settings_state: SettingsPageState,
     allow_exit: Arc<AtomicBool>,
+    shutdown_done: Arc<AtomicBool>,
     announcement: AnnouncementData,
     announcement_open: bool,
     update_modal_dismissed: bool,
+    last_downloaded_tag: Option<String>,
     minigames_state: crate::minigames::MinigamesState,
     mascot: crate::mascot::MascotPlayer,
     snow: crate::snow::SnowSystem,
     rounding_applied: bool,
+    nav_pill_y: Option<f32>,
+    active_tile_rect: Option<Rect>,
+    last_tray_active: Option<bool>,
+    on_connection_sync: Option<Box<dyn FnMut(bool)>>,
 }
 
 impl RemontyashApp {
@@ -81,6 +87,7 @@ impl RemontyashApp {
         snapshot: Arc<RwLock<UiSnapshot>>,
         tx: Sender<UiAction>,
         allow_exit: Arc<AtomicBool>,
+        shutdown_done: Arc<AtomicBool>,
     ) -> Self {
         install_fonts(&cc.egui_ctx);
 
@@ -95,8 +102,6 @@ impl RemontyashApp {
         let announcement = AnnouncementData::default();
         let announcement_open = snapshot.read().settings.seen_announcement_id.as_deref()
             != Some(announcement.id.as_str());
-        // Mandatory automatic update check on every launch
-        let _ = tx.send(UiAction::CheckUpdates);
 
         Self {
             snapshot,
@@ -107,14 +112,25 @@ impl RemontyashApp {
             servers_state: ServersPageState::default(),
             settings_state: SettingsPageState::default(),
             allow_exit,
+            shutdown_done,
             announcement,
             announcement_open,
             update_modal_dismissed: false,
+            last_downloaded_tag: None,
             minigames_state: crate::minigames::MinigamesState::default(),
             mascot: crate::mascot::MascotPlayer::default(),
             snow: crate::snow::SnowSystem::new(),
             rounding_applied: false,
+            nav_pill_y: None,
+            active_tile_rect: None,
+            last_tray_active: None,
+            on_connection_sync: None,
         }
+    }
+
+    pub fn with_tray_sync(mut self, f: Box<dyn FnMut(bool)>) -> Self {
+        self.on_connection_sync = Some(f);
+        self
     }
 
     fn switch_tab(&mut self, next: NavTab, _now: f64) {
@@ -198,6 +214,16 @@ impl eframe::App for RemontyashApp {
         }
 
         let snap = self.snapshot.read().clone();
+        let is_active = matches!(
+            snap.connection,
+            ConnectionState::Connected | ConnectionState::Connecting
+        );
+        if self.last_tray_active != Some(is_active) {
+            self.last_tray_active = Some(is_active);
+            if let Some(cb) = self.on_connection_sync.as_mut() {
+                cb(is_active);
+            }
+        }
         let theme = ThemePalette::from_dark(snap.settings.dark_mode);
 
         // Enforce Stroke::NONE and Shadow::NONE while preserving visible label foreground strokes.
@@ -240,11 +266,22 @@ impl eframe::App for RemontyashApp {
         }
         let ease = self.page_anim.clamp(0.0, 1.0);
 
-        let needs_fast_repaint = snap.connection == ConnectionState::Connecting
-            || snap.testing_delays
-            || snap.updating_subs
-            || (self.tab == NavTab::Traffic && snap.connection == ConnectionState::Connected);
-        let repaint_ms = if snap.settings.snow_enabled {
+        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let needs_fast_repaint = !is_minimized
+            && (snap.connection == ConnectionState::Connecting
+                || snap.testing_delays
+                || snap.updating_subs
+                || (self.tab == NavTab::Traffic && snap.connection == ConnectionState::Connected)
+                || (self.tab == NavTab::Updates
+                    && matches!(
+                        snap.update_state,
+                        UpdateState::Checking
+                            | UpdateState::Downloading { .. }
+                            | UpdateState::Installing { .. }
+                    )));
+        let repaint_ms = if is_minimized {
+            500
+        } else if snap.settings.snow_enabled {
             16
         } else if needs_fast_repaint || (snap.settings.show_mascot && self.tab == NavTab::Home) {
             33
@@ -314,17 +351,43 @@ impl eframe::App for RemontyashApp {
 
                             ui.add_space(16.0);
 
+                            self.active_tile_rect = None;
+                            let pill_shape_idx = ui.painter().add(Shape::Noop);
+                            let upd_badge = matches!(
+                                snap.update_state,
+                                UpdateState::Downloading { .. } | UpdateState::Downloaded { .. }
+                            );
+
                             for (tab, icon, tip) in NavTab::TOP_NAV {
-                                self.paint_nav_tile(ui, &theme, tab, icon, tip, now);
+                                self.paint_nav_tile(ui, &theme, tab, icon, tip, false, now);
                                 ui.add_space(6.0);
                             }
 
                             ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
                                 for (tab, icon, tip) in NavTab::BOTTOM_NAV.into_iter().rev() {
-                                    self.paint_nav_tile(ui, &theme, tab, icon, tip, now);
+                                    let show_badge = tab == NavTab::Updates && upd_badge;
+                                    self.paint_nav_tile(
+                                        ui, &theme, tab, icon, tip, show_badge, now,
+                                    );
                                     ui.add_space(6.0);
                                 }
                             });
+
+                            if let Some(target_r) = self.active_tile_rect {
+                                let pill_y = self.nav_pill_y.get_or_insert(target_r.top());
+                                *pill_y += (target_r.top() - *pill_y) * (1.0 - (-dt * 18.0).exp());
+                                if (target_r.top() - *pill_y).abs() > 0.35 {
+                                    ctx.request_repaint();
+                                } else {
+                                    *pill_y = target_r.top();
+                                }
+                                let pill_rect =
+                                    Rect::from_min_size(pos2(target_r.left(), *pill_y), target_r.size());
+                                ui.painter().set(
+                                    pill_shape_idx,
+                                    Shape::rect_filled(pill_rect, CornerRadius::same(14), theme.accent),
+                                );
+                            }
                         });
                     },
                 );
@@ -425,10 +488,18 @@ impl eframe::App for RemontyashApp {
                 .send(UiAction::MarkAnnouncementRead(self.announcement.id.clone()));
         }
 
-        // Auto-update prompt modal when a newer GitHub release is available
-        if !self.announcement_open && !self.update_modal_dismissed {
-            if let rc_core::UpdateState::Ready(ref info) = snap.update_state {
-                if info.has_update {
+        // Reset dismissal automatically if a newer tag finishes downloading
+        if let UpdateState::Downloaded { ref tag, .. } = snap.update_state {
+            if self.last_downloaded_tag.as_deref() != Some(tag.as_str()) {
+                self.last_downloaded_tag = Some(tag.clone());
+                self.update_modal_dismissed = false;
+            }
+        }
+
+        // In-app 1-click installer modal once the update package has downloaded in background
+        if !self.announcement_open {
+            match &snap.update_state {
+                UpdateState::Downloaded { tag, notes, .. } if !self.update_modal_dismissed => {
                     let screen = ctx.screen_rect();
                     egui::Area::new(Id::new("rc-auto-update-backdrop"))
                         .order(egui::Order::Foreground)
@@ -453,34 +524,30 @@ impl eframe::App for RemontyashApp {
                                 .show(ui, |ui| {
                                     ui.set_width(440.0);
                                     ui.label(
-                                        egui::RichText::new("ДОСТУПНО ОБНОВЛЕНИЕ")
+                                        egui::RichText::new("ОБНОВЛЕНИЕ ГОТОВО К УСТАНОВКЕ")
                                             .font(crate::theme::font_mono(11.0))
                                             .color(theme.accent),
                                     );
                                     ui.add_space(4.0);
                                     ui.label(
-                                        egui::RichText::new(format!(
-                                            "Remontyash Relay {}",
-                                            info.tag
-                                        ))
-                                        .font(crate::theme::font_display(19.0))
-                                        .color(theme.text_primary),
+                                        egui::RichText::new(format!("Remontyash Relay {tag}"))
+                                            .font(crate::theme::font_display(19.0))
+                                            .color(theme.text_primary),
                                     );
                                     ui.add_space(4.0);
                                     ui.label(
                                         egui::RichText::new(format!(
-                                            "Текущая версия: v{} → Новая: {}",
-                                            info.current_version, info.tag
+                                            "Текущая версия: v{APP_VERSION} → Новая: {tag}"
                                         ))
                                         .font(crate::theme::font_body(12.5))
                                         .color(theme.text_secondary),
                                     );
-                                    if !info.notes.trim().is_empty() {
+                                    if !notes.trim().is_empty() {
                                         ui.add_space(10.0);
                                         crate::widgets::nested_card(ui, &theme, 14.0, 12, |ui| {
                                             ui.label(
                                                 egui::RichText::new(
-                                                    info.notes
+                                                    notes
                                                         .trim()
                                                         .chars()
                                                         .take(360)
@@ -493,20 +560,15 @@ impl eframe::App for RemontyashApp {
                                     }
                                     ui.add_space(14.0);
                                     ui.horizontal(|ui| {
-                                        let dl = info
-                                            .asset_url
-                                            .as_ref()
-                                            .unwrap_or(&info.release_url);
                                         if crate::widgets::accent_pill_button(
                                             ui,
                                             &theme,
-                                            "Скачать обновление",
-                                            vec2(190.0, 38.0),
+                                            "Установить обновление",
+                                            vec2(214.0, 38.0),
                                         )
                                         .clicked()
                                         {
-                                            ctx.open_url(egui::OpenUrl::new_tab(dl));
-                                            self.update_modal_dismissed = true;
+                                            let _ = self.tx.send(UiAction::InstallDownloadedUpdate);
                                         }
                                         ui.add_space(8.0);
                                         if crate::widgets::glass_pill_button(
@@ -523,6 +585,53 @@ impl eframe::App for RemontyashApp {
                                 });
                         });
                 }
+                UpdateState::Installing { tag } => {
+                    let screen = ctx.screen_rect();
+                    egui::Area::new(Id::new("rc-auto-update-backdrop"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(screen.min)
+                        .show(ctx, |ui| {
+                            let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                            ui.painter().rect_filled(
+                                r,
+                                CornerRadius::ZERO,
+                                Color32::from_rgba_unmultiplied(0, 0, 0, 150),
+                            );
+                        });
+                    egui::Area::new(Id::new("rc-auto-update-modal"))
+                        .order(egui::Order::Tooltip)
+                        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                        .show(ctx, |ui| {
+                            egui::Frame::NONE
+                                .fill(theme.modal_bg)
+                                .corner_radius(CornerRadius::same(22))
+                                .stroke(Stroke::NONE)
+                                .inner_margin(egui::Margin::same(22))
+                                .show(ui, |ui| {
+                                    ui.set_width(380.0);
+                                    ui.label(
+                                        egui::RichText::new("УСТАНОВКА ОБНОВЛЕНИЯ")
+                                            .font(crate::theme::font_mono(11.0))
+                                            .color(theme.accent),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(format!("Запускаем установщик {tag}..."))
+                                            .font(crate::theme::font_display(17.5))
+                                            .color(theme.text_primary),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "VPN и системный прокси безопасно отключаются перед обновлением.",
+                                        )
+                                        .font(crate::theme::font_body(12.5))
+                                        .color(theme.text_secondary),
+                                    );
+                                });
+                        });
+                }
+                _ => {}
             }
         }
 
@@ -531,11 +640,18 @@ impl eframe::App for RemontyashApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let _ = self.tx.send(UiAction::Shutdown);
+        let start = std::time::Instant::now();
+        while !self.shutdown_done.load(Ordering::SeqCst)
+            && start.elapsed() < std::time::Duration::from_millis(1500)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
         rc_core::win_sys::emergency_cleanup();
     }
 }
 
 impl RemontyashApp {
+    #[allow(clippy::too_many_arguments)]
     fn paint_nav_tile(
         &mut self,
         ui: &mut Ui,
@@ -543,6 +659,7 @@ impl RemontyashApp {
         tab: NavTab,
         icon: IconKind,
         tooltip: &str,
+        badge: bool,
         now: f64,
     ) {
         let active = self.tab == tab;
@@ -552,24 +669,38 @@ impl RemontyashApp {
             resp.hovered(),
             0.14,
         );
+        let active_t = ui.ctx().animate_bool_with_time(
+            Id::new(("nav-tile-active", icon as u8)),
+            active,
+            0.16,
+        );
 
-        let bg = if active {
-            theme.accent
-        } else {
-            lerp_color(Color32::TRANSPARENT, theme.hover_tint, hover_t)
-        };
-        ui.painter().rect_filled(rect, CornerRadius::same(14), bg);
-        let fg = if active {
-            theme.on_accent
-        } else {
-            lerp_color(theme.text_secondary, theme.text_primary, hover_t)
-        };
+        let bg = lerp_color(
+            Color32::TRANSPARENT,
+            theme.hover_tint,
+            hover_t * (1.0 - active_t),
+        );
+        if bg.a() > 0 {
+            ui.painter().rect_filled(rect, CornerRadius::same(14), bg);
+        }
+        let fg = lerp_color(
+            lerp_color(theme.text_secondary, theme.text_primary, hover_t),
+            theme.on_accent,
+            active_t,
+        );
         paint_icon(ui.painter(), rect.shrink(11.0), icon, fg);
         if active {
+            self.active_tile_rect = Some(rect);
             ui.painter().circle_filled(
                 pos2(rect.right() - 8.0, rect.top() + 8.0),
                 2.8,
                 theme.accent_dot,
+            );
+        } else if badge {
+            ui.painter().circle_filled(
+                pos2(rect.right() - 8.0, rect.top() + 8.0),
+                3.2,
+                theme.accent,
             );
         }
         if resp.on_hover_text(tooltip).clicked() {

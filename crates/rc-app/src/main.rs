@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::{IconData, ViewportBuilder, ViewportCommand};
 use parking_lot::Mutex;
 use rc_core::controller::CoreHandle;
-use rc_core::{APP_DISPLAY_NAME, UiAction, win_sys};
+use rc_core::{APP_DISPLAY_NAME, ConnectionState, UiAction, win_sys};
 use rc_ui::RemontyashApp;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -58,12 +58,25 @@ fn main() {
         }
     };
 
-    let start_minimized = core.snapshot().settings.start_minimized;
+    let launched_autostart = std::env::args().any(|a| a == "--autostart");
+    let start_minimized = core.snapshot().settings.start_minimized || launched_autostart;
+    let initial_active = matches!(
+        core.snapshot().connection,
+        ConnectionState::Connected | ConnectionState::Connecting
+    );
     let (egui_icon, tray_icon_img) = load_app_icon();
 
     let menu = Menu::new();
     let item_show = MenuItem::new("Показать окно", true, None);
-    let item_toggle = MenuItem::new("Быстрое подключение / Отключить", true, None);
+    let item_toggle = MenuItem::new(
+        if initial_active {
+            "Отключить VPN"
+        } else {
+            "Подключить VPN"
+        },
+        true,
+        None,
+    );
     let item_quit = MenuItem::new("Выход", true, None);
     let _ = menu.append(&item_show);
     let _ = menu.append(&item_toggle);
@@ -84,6 +97,7 @@ fn main() {
     let tray_tx = core.tx.clone();
     let tray_ctx = Arc::clone(&ctx_slot);
     let tray_exit = Arc::clone(&allow_exit);
+    let tray_shutdown_done = Arc::clone(&core.shutdown_done);
 
     std::thread::Builder::new()
         .name("rc-tray-events".into())
@@ -106,12 +120,18 @@ fn main() {
                     } else if ev.id == quit_id {
                         tray_exit.store(true, Ordering::SeqCst);
                         let _ = tray_tx.send(UiAction::Shutdown);
+                        let wait_start = Instant::now();
+                        while !tray_shutdown_done.load(Ordering::SeqCst)
+                            && wait_start.elapsed() < Duration::from_millis(2000)
+                        {
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
                         win_sys::emergency_cleanup();
                         if let Some(ctx) = tray_ctx.lock().as_ref() {
                             ctx.send_viewport_cmd(ViewportCommand::Close);
                             ctx.request_repaint();
                         }
-                        std::thread::sleep(Duration::from_millis(120));
+                        std::thread::sleep(Duration::from_millis(80));
                         std::process::exit(0);
                     }
                 }
@@ -136,7 +156,7 @@ fn main() {
                         ctx.request_repaint();
                     }
                 }
-                std::thread::sleep(Duration::from_millis(45));
+                std::thread::sleep(Duration::from_millis(60));
             }
         })
         .ok();
@@ -145,6 +165,7 @@ fn main() {
         .with_title(APP_DISPLAY_NAME)
         .with_inner_size([1060.0, 700.0])
         .with_min_inner_size([960.0, 640.0])
+        .with_max_inner_size([1680.0, 1080.0])
         .with_resizable(true)
         .with_decorations(false)
         .with_visible(!start_minimized)
@@ -158,6 +179,7 @@ fn main() {
     let snapshot = Arc::clone(&core.snapshot);
     let tx = core.tx.clone();
     let exit_flag = Arc::clone(&allow_exit);
+    let shutdown_done = Arc::clone(&core.shutdown_done);
     let ui_ctx_bind = Arc::clone(&ctx_slot);
 
     let _ = eframe::run_native(
@@ -165,7 +187,17 @@ fn main() {
         native_opts,
         Box::new(move |cc| {
             *ui_ctx_bind.lock() = Some(cc.egui_ctx.clone());
-            Ok(Box::new(RemontyashApp::new(cc, snapshot, tx, exit_flag)))
+            Ok(Box::new(
+                RemontyashApp::new(cc, snapshot, tx, exit_flag, shutdown_done).with_tray_sync(
+                    Box::new(move |active| {
+                        item_toggle.set_text(if active {
+                            "Отключить VPN"
+                        } else {
+                            "Подключить VPN"
+                        });
+                    }),
+                ),
+            ))
         }),
     );
 

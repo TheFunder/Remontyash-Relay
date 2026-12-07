@@ -1,7 +1,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
 use chrono::Local;
@@ -16,12 +17,13 @@ use crate::subs::{
     parse_subscription_payload, save_config, stable_id,
 };
 use crate::telemetry::{
-    TelemetryState, check_github_updates, graceful_disable_tun, measure_citrus_proxy_delay,
-    measure_tcp_delay, select_citrus_proxy,
+    TelemetryState, check_github_updates, download_update_installer, graceful_disable_tun,
+    measure_citrus_proxy_delay, measure_tcp_delay, select_citrus_proxy,
 };
 use crate::win_sys::{
     ProcessJob, cleanup_stale_proxy_on_startup, disable_system_proxy, enable_system_proxy,
-    is_elevated, relaunch_elevated,
+    install_shutdown_handler, is_autostart_enabled, is_elevated, launch_update_installer,
+    relaunch_elevated, set_autostart,
 };
 use crate::{
     CLASH_API_ADDR, ConnectionMode, ConnectionState, LogLevel, ServerNode, StoredConfig,
@@ -49,14 +51,17 @@ mod futures_bridge {
 pub struct CoreHandle {
     pub snapshot: Arc<RwLock<UiSnapshot>>,
     pub tx: Sender<UiAction>,
+    pub shutdown_done: Arc<AtomicBool>,
     _job: Arc<ProcessJob>,
 }
 
 impl CoreHandle {
     pub fn start(on_ui_wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self, String> {
         cleanup_stale_proxy_on_startup();
+        install_shutdown_handler();
         let job = Arc::new(ProcessJob::new()?);
-        let (stored, migration_notice) = load_or_migrate_config();
+        let (mut stored, migration_notice) = load_or_migrate_config();
+        stored.settings.auto_start_with_windows = is_autostart_enabled();
         let presets = discover_zapret_presets();
         let admin = is_elevated();
 
@@ -76,9 +81,11 @@ impl CoreHandle {
         let (tokio_tx, tokio_rx) = tokio::sync::mpsc::unbounded_channel::<UiAction>();
         forward_channel(std_rx, tokio_tx.clone());
 
+        let shutdown_done = Arc::new(AtomicBool::new(false));
         let snap_clone = Arc::clone(&snapshot);
         let job_clone = Arc::clone(&job);
         let wake_clone = Arc::clone(&on_ui_wake);
+        let shutdown_clone = Arc::clone(&shutdown_done);
 
         std::thread::Builder::new()
             .name("rc-core-runtime".into())
@@ -95,6 +102,7 @@ impl CoreHandle {
                     tokio_tx,
                     tokio_rx,
                     wake_clone,
+                    shutdown_clone,
                 ));
             })
             .map_err(|e| format!("Не удалось запустить фоновый поток: {e}"))?;
@@ -102,6 +110,7 @@ impl CoreHandle {
         Ok(Self {
             snapshot,
             tx: std_tx,
+            shutdown_done,
             _job: job,
         })
     }
@@ -121,7 +130,69 @@ enum InternalEvent {
         res: Result<SubscriptionFetchResult, String>,
     },
     AllDelaysFinished(Vec<(String, Option<u32>)>),
-    UpdatesFinished(Result<crate::UpdateInfo, String>),
+    ActivePingFinished {
+        node_id: String,
+        delay: Option<u32>,
+    },
+    FailoverResult(Option<(String, u32)>),
+    UpdatesChecked(Result<crate::UpdateInfo, String>),
+    UpdateDownloadProgress {
+        tag: String,
+        pct: u8,
+        downloaded: u64,
+        total: u64,
+    },
+    UpdateDownloaded {
+        tag: String,
+        path: String,
+        notes: String,
+    },
+    UpdateFailed(String),
+}
+
+fn spawn_active_ping(
+    http: &reqwest::Client,
+    ev_tx: &UnboundedSender<InternalEvent>,
+    node: &ServerNode,
+    proxy_name: Option<String>,
+) {
+    let hc = http.clone();
+    let etx = ev_tx.clone();
+    let node_id = node.id.clone();
+    let host = node.server.clone();
+    let port = node.port;
+    tokio::spawn(async move {
+        let delay = match proxy_name {
+            Some(pname) => measure_citrus_proxy_delay(&hc, CLASH_API_ADDR, &pname).await,
+            None => measure_tcp_delay(&host, port).await,
+        };
+        let _ = etx.send(InternalEvent::ActivePingFinished { node_id, delay });
+    });
+}
+
+fn spawn_update_check(
+    http: &reqwest::Client,
+    ev_tx: &UnboundedSender<InternalEvent>,
+    snapshot: &Arc<RwLock<UiSnapshot>>,
+) {
+    {
+        let mut s = snapshot.write();
+        if matches!(
+            s.update_state,
+            UpdateState::Checking
+                | UpdateState::Downloading { .. }
+                | UpdateState::Installing { .. }
+        ) {
+            return;
+        }
+        s.update_state = UpdateState::Checking;
+    }
+    let hc = http.clone();
+    let etx = ev_tx.clone();
+    tokio::spawn(async move {
+        let res = check_github_updates(&hc).await;
+        let _ = etx.send(InternalEvent::UpdatesChecked(res));
+    });
 }
 
 async fn run_backend_loop(
@@ -131,6 +202,7 @@ async fn run_backend_loop(
     _action_tx: UnboundedSender<UiAction>,
     mut action_rx: tokio::sync::mpsc::UnboundedReceiver<UiAction>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    shutdown_done: Arc<AtomicBool>,
 ) {
     let logs: LogBuffer = Arc::new(Mutex::new(VecDeque::with_capacity(256)));
     push_log(
@@ -158,6 +230,12 @@ async fn run_backend_loop(
     let mut active_proxy_map: HashMap<String, String> = HashMap::new();
     let mut active_zapret: Option<String> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
+
+    let mut ping_in_flight = false;
+    let mut failover_in_flight = false;
+    let mut consecutive_ping_failures: u32 = 0;
+    let mut next_ping_at = tokio::time::Instant::now() + Duration::from_secs(12);
+    let mut next_update_at = tokio::time::Instant::now() + Duration::from_secs(3);
 
     // Auto-start Zapret or VPN if enabled in settings
     if cfg.settings.zapret_enabled {
@@ -213,6 +291,14 @@ async fn run_backend_loop(
     loop {
         tokio::select! {
             _ = tick.tick() => {
+                let now = tokio::time::Instant::now();
+
+                // Scheduled startup + periodic 4-hour background update check
+                if now >= next_update_at {
+                    next_update_at = now + Duration::from_secs(4 * 3600);
+                    spawn_update_check(&http, &ev_tx, &snapshot);
+                }
+
                 // Detect unexpected core or zapret exit.
                 if matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting) && !runner.is_citrus_running() {
                     let reason = logs
@@ -226,13 +312,23 @@ async fn run_backend_loop(
                     push_log(&logs, "core", LogLevel::Error, reason);
                     connected_since = None;
                     connected_server = None;
+                    ping_in_flight = false;
+                    failover_in_flight = false;
+                    consecutive_ping_failures = 0;
                     let _ = disable_system_proxy();
                     telemetry.reset();
                 } else if conn_state == ConnectionState::Connecting && runner.is_citrus_running() {
-                    // Transition to Connected once Clash API answers.
+                    // Transition to Connected once Clash API answers, then immediately measure active node latency.
                     if let Some(sample) = telemetry.poll(&http, CLASH_API_ADDR).await {
                         conn_state = ConnectionState::Connected;
                         connected_since = Some(Local::now().timestamp());
+                        consecutive_ping_failures = 0;
+                        if let Some(ref node) = connected_server {
+                            ping_in_flight = true;
+                            next_ping_at = now + Duration::from_secs(12);
+                            let pname = active_proxy_map.get(&node.id).cloned();
+                            spawn_active_ping(&http, &ev_tx, node, pname);
+                        }
                         sync_snapshot(
                             &snapshot,
                             &cfg,
@@ -246,6 +342,16 @@ async fn run_backend_loop(
                         );
                         wake();
                         continue;
+                    }
+                }
+
+                // Continuous active-node latency monitoring while Connected
+                if conn_state == ConnectionState::Connected && !ping_in_flight && !failover_in_flight && now >= next_ping_at {
+                    if let Some(ref node) = connected_server {
+                        ping_in_flight = true;
+                        next_ping_at = now + Duration::from_secs(12);
+                        let pname = active_proxy_map.get(&node.id).cloned();
+                        spawn_active_ping(&http, &ev_tx, node, pname);
                     }
                 }
 
@@ -307,9 +413,18 @@ async fn run_backend_loop(
                                     }
                                     let grp = sub.name.clone();
                                     let count = fetched.nodes.len();
-                                    cfg.nodes.retain(|n| n.group != old_grp && n.group != grp);
+                                    cfg.nodes.retain(|n| {
+                                        if let Some(nid) = n.sub_id.as_deref() {
+                                            nid != sub_id.as_str()
+                                        } else {
+                                            n.group != old_grp && n.group != grp
+                                        }
+                                    });
                                     for mut n in fetched.nodes {
                                         n.group = grp.clone();
+                                        n.sub_id = Some(sub_id.clone());
+                                        // Disambiguate node IDs across multiple subscriptions so identical servers never collide.
+                                        n.id = stable_id(&format!("node-{sub_id}"), &n.id);
                                         cfg.nodes.push(n);
                                     }
                                     sub.node_count = count;
@@ -346,16 +461,255 @@ async fn run_backend_loop(
                             if let Some(node) = cfg.nodes.iter_mut().find(|n| n.id == id) {
                                 node.delay_ms = delay;
                             }
+                            if let Some(ref mut active) = connected_server {
+                                if active.id == id {
+                                    active.delay_ms = delay;
+                                }
+                            }
                         }
                         let _ = save_config(&cfg);
                         snapshot.write().testing_delays = false;
                         push_log(&logs, "ping", LogLevel::Info, "Замер задержки серверов завершён");
                     }
-                    InternalEvent::UpdatesFinished(res) => {
-                        snapshot.write().update_state = match res {
-                            Ok(info) => UpdateState::Ready(info),
-                            Err(msg) => UpdateState::Failed(msg),
+                    InternalEvent::ActivePingFinished { node_id, delay } => {
+                        ping_in_flight = false;
+                        if let Some(n) = cfg.nodes.iter_mut().find(|n| n.id == node_id) {
+                            n.delay_ms = delay;
+                        }
+                        if conn_state == ConnectionState::Connected
+                            && connected_server.as_ref().is_some_and(|s| s.id == node_id)
+                        {
+                            if let Some(ms) = delay {
+                                consecutive_ping_failures = 0;
+                                if let Some(ref mut active) = connected_server {
+                                    active.delay_ms = Some(ms);
+                                }
+                                next_ping_at = tokio::time::Instant::now() + Duration::from_secs(12);
+                            } else {
+                                if let Some(ref mut active) = connected_server {
+                                    active.delay_ms = None;
+                                }
+                                consecutive_ping_failures += 1;
+                                if consecutive_ping_failures == 1 {
+                                    push_log(
+                                        &logs,
+                                        "ping",
+                                        LogLevel::Warn,
+                                        "Узел не ответил, повторная проверка через 3 сек...",
+                                    );
+                                    next_ping_at =
+                                        tokio::time::Instant::now() + Duration::from_secs(3);
+                                } else if !failover_in_flight {
+                                    failover_in_flight = true;
+                                    push_log(
+                                        &logs,
+                                        "core",
+                                        LogLevel::Warn,
+                                        "Связь с текущим узлом потеряна — поиск живого узла...",
+                                    );
+                                    let active_grp = connected_server
+                                        .as_ref()
+                                        .map(|s| s.group.clone())
+                                        .unwrap_or_default();
+                                    let mut candidates: Vec<(String, String)> = Vec::new();
+                                    for n in cfg
+                                        .nodes
+                                        .iter()
+                                        .filter(|n| n.id != node_id && n.group == active_grp)
+                                        .chain(
+                                            cfg.nodes
+                                                .iter()
+                                                .filter(|n| n.id != node_id && n.group != active_grp),
+                                        )
+                                        .take(8)
+                                    {
+                                        if let Some(pname) = active_proxy_map.get(&n.id) {
+                                            candidates.push((n.id.clone(), pname.clone()));
+                                        }
+                                    }
+                                    let hc = http.clone();
+                                    let etx = ev_tx.clone();
+                                    tokio::spawn(async move {
+                                        let mut best: Option<(String, u32)> = None;
+                                        for (cid, pname) in candidates {
+                                            if let Some(ms) =
+                                                measure_citrus_proxy_delay(&hc, CLASH_API_ADDR, &pname)
+                                                    .await
+                                            {
+                                                if best.as_ref().is_none_or(|b| ms < b.1) {
+                                                    best = Some((cid, ms));
+                                                }
+                                            }
+                                        }
+                                        let _ = etx.send(InternalEvent::FailoverResult(best));
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    InternalEvent::FailoverResult(best_opt) => {
+                        failover_in_flight = false;
+                        if conn_state == ConnectionState::Connected {
+                            let switched = if let Some((new_id, ms)) = best_opt {
+                                if let (Some(mut new_node), Some(pname)) = (
+                                    cfg.nodes.iter().find(|n| n.id == new_id).cloned(),
+                                    active_proxy_map.get(&new_id).cloned(),
+                                ) {
+                                    if select_citrus_proxy(&http, CLASH_API_ADDR, "PROXY", &pname)
+                                        .await
+                                        .is_ok()
+                                    {
+                                        new_node.delay_ms = Some(ms);
+                                        if let Some(n) = cfg.nodes.iter_mut().find(|n| n.id == new_id) {
+                                            n.delay_ms = Some(ms);
+                                        }
+                                        cfg.settings.selected_server_id = Some(new_id);
+                                        let _ = save_config(&cfg);
+                                        push_log(
+                                            &logs,
+                                            "core",
+                                            LogLevel::Info,
+                                            format!(
+                                                "Автопереключение на живой узел «{}» ({ms} ms)",
+                                                new_node.name
+                                            ),
+                                        );
+                                        connected_server = Some(new_node);
+                                        consecutive_ping_failures = 0;
+                                        next_ping_at =
+                                            tokio::time::Instant::now() + Duration::from_secs(12);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+
+                            if !switched {
+                                if cfg.settings.connection_mode == ConnectionMode::VpnTun {
+                                    graceful_disable_tun(&http, CLASH_API_ADDR).await;
+                                }
+                                stop_connection(
+                                    &mut runner,
+                                    &mut telemetry,
+                                    &mut conn_state,
+                                    &mut connected_since,
+                                    &mut connected_server,
+                                    &mut active_proxy_map,
+                                );
+                                consecutive_ping_failures = 0;
+                                conn_state = ConnectionState::Error(
+                                    "Обрыв связи: узел не отвечает, переподключитесь".to_string(),
+                                );
+                                push_log(
+                                    &logs,
+                                    "core",
+                                    LogLevel::Error,
+                                    "Соединение разорвано: активный и резервные узлы не отвечают",
+                                );
+                            }
+                        }
+                    }
+                    InternalEvent::UpdatesChecked(res) => {
+                        match res {
+                            Ok(info) => {
+                                if !info.has_update {
+                                    snapshot.write().update_state = UpdateState::UpToDate {
+                                        version: info.current_version,
+                                    };
+                                } else if let Some(url) = info.asset_url {
+                                    let tag = info.tag.clone();
+                                    let notes = info.notes.clone();
+                                    snapshot.write().update_state = UpdateState::Downloading {
+                                        tag: tag.clone(),
+                                        progress_pct: 0,
+                                        downloaded: 0,
+                                        total: 0,
+                                    };
+                                    let hc = http.clone();
+                                    let etx = ev_tx.clone();
+                                    tokio::spawn(async move {
+                                        let tag_cb = tag.clone();
+                                        let etx_cb = etx.clone();
+                                        let res = download_update_installer(
+                                            &hc,
+                                            &tag,
+                                            &url,
+                                            move |downloaded, total| {
+                                                let pct = if total > 0 {
+                                                    ((downloaded as f64 / total as f64) * 100.0)
+                                                        .clamp(0.0, 100.0) as u8
+                                                } else {
+                                                    0
+                                                };
+                                                let _ = etx_cb.send(
+                                                    InternalEvent::UpdateDownloadProgress {
+                                                        tag: tag_cb.clone(),
+                                                        pct,
+                                                        downloaded,
+                                                        total,
+                                                    },
+                                                );
+                                            },
+                                        )
+                                        .await;
+                                        match res {
+                                            Ok(path) => {
+                                                let _ = etx.send(InternalEvent::UpdateDownloaded {
+                                                    tag,
+                                                    path: path.to_string_lossy().to_string(),
+                                                    notes,
+                                                });
+                                            }
+                                            Err(err) => {
+                                                let _ = etx.send(InternalEvent::UpdateFailed(err));
+                                            }
+                                        }
+                                    });
+                                } else {
+                                    snapshot.write().update_state = UpdateState::Failed(
+                                        "В релизе не найден установщик .exe".to_string(),
+                                    );
+                                }
+                            }
+                            Err(msg) => {
+                                snapshot.write().update_state = UpdateState::Failed(msg);
+                            }
+                        }
+                    }
+                    InternalEvent::UpdateDownloadProgress {
+                        tag,
+                        pct,
+                        downloaded,
+                        total,
+                    } => {
+                        snapshot.write().update_state = UpdateState::Downloading {
+                            tag,
+                            progress_pct: pct,
+                            downloaded,
+                            total,
                         };
+                    }
+                    InternalEvent::UpdateDownloaded { tag, path, notes } => {
+                        push_log(
+                            &logs,
+                            "upd",
+                            LogLevel::Info,
+                            format!("Обновление {tag} скачано и готово к установке"),
+                        );
+                        snapshot.write().update_state = UpdateState::Downloaded {
+                            tag,
+                            installer_path: path,
+                            notes,
+                        };
+                    }
+                    InternalEvent::UpdateFailed(msg) => {
+                        push_log(&logs, "upd", LogLevel::Warn, msg.clone());
+                        snapshot.write().update_state = UpdateState::Failed(msg);
                     }
                 }
                 sync_snapshot(
@@ -439,6 +793,10 @@ async fn run_backend_loop(
                                 match select_citrus_proxy(&http, CLASH_API_ADDR, "PROXY", &proxy_name).await {
                                     Ok(()) => {
                                         connected_server = Some(node.clone());
+                                        consecutive_ping_failures = 0;
+                                        ping_in_flight = true;
+                                        next_ping_at = tokio::time::Instant::now() + Duration::from_secs(12);
+                                        spawn_active_ping(&http, &ev_tx, &node, Some(proxy_name));
                                         push_log(
                                             &logs,
                                             "core",
@@ -634,7 +992,13 @@ async fn run_backend_loop(
                         if let Some(pos) = cfg.subscriptions.iter().position(|s| s.id == id) {
                             let grp = cfg.subscriptions[pos].name.clone();
                             cfg.subscriptions.remove(pos);
-                            cfg.nodes.retain(|n| n.group != grp);
+                            cfg.nodes.retain(|n| {
+                                if let Some(nid) = n.sub_id.as_deref() {
+                                    nid != id.as_str()
+                                } else {
+                                    n.group != grp
+                                }
+                            });
                             if let Some(sel) = &cfg.settings.selected_server_id {
                                 if !cfg.nodes.iter().any(|n| &n.id == sel) {
                                     cfg.settings.selected_server_id = cfg.nodes.first().map(|n| n.id.clone());
@@ -772,6 +1136,28 @@ async fn run_backend_loop(
                         cfg.settings.start_minimized = v;
                         let _ = save_config(&cfg);
                     }
+                    UiAction::SetAutoStart(v) => {
+                        match set_autostart(v) {
+                            Ok(()) => {
+                                cfg.settings.auto_start_with_windows = v;
+                                let _ = save_config(&cfg);
+                                push_log(
+                                    &logs,
+                                    "sys",
+                                    LogLevel::Info,
+                                    if v {
+                                        "Автозапуск Windows включён (быстрый старт PT0S)"
+                                    } else {
+                                        "Автозапуск Windows отключён"
+                                    },
+                                );
+                            }
+                            Err(e) => {
+                                cfg.settings.auto_start_with_windows = is_autostart_enabled();
+                                push_log(&logs, "sys", LogLevel::Error, e);
+                            }
+                        }
+                    }
                     UiAction::SetGameFilter(v) => {
                         cfg.settings.game_filter = v;
                         let _ = save_config(&cfg);
@@ -818,13 +1204,52 @@ async fn run_backend_loop(
                         crate::win_sys::open_folder(&dir);
                     }
                     UiAction::CheckUpdates => {
-                        snapshot.write().update_state = UpdateState::Checking;
-                        let hc = http.clone();
-                        let etx = ev_tx.clone();
-                        tokio::spawn(async move {
-                            let res = check_github_updates(&hc).await;
-                            let _ = etx.send(InternalEvent::UpdatesFinished(res));
-                        });
+                        next_update_at = tokio::time::Instant::now() + Duration::from_secs(4 * 3600);
+                        spawn_update_check(&http, &ev_tx, &snapshot);
+                    }
+                    UiAction::InstallDownloadedUpdate => {
+                        let cur_upd = snapshot.read().update_state.clone();
+                        if let UpdateState::Downloaded {
+                            tag,
+                            installer_path,
+                            ..
+                        } = cur_upd
+                        {
+                            snapshot.write().update_state = UpdateState::Installing {
+                                tag: tag.clone(),
+                            };
+                            wake();
+                            if cfg.settings.connection_mode == ConnectionMode::VpnTun
+                                && matches!(conn_state, ConnectionState::Connected | ConnectionState::Connecting)
+                            {
+                                graceful_disable_tun(&http, CLASH_API_ADDR).await;
+                            }
+                            stop_connection(
+                                &mut runner,
+                                &mut telemetry,
+                                &mut conn_state,
+                                &mut connected_since,
+                                &mut connected_server,
+                                &mut active_proxy_map,
+                            );
+                            runner.stop_zapret();
+                            match launch_update_installer(&installer_path) {
+                                Ok(()) => {
+                                    push_log(
+                                        &logs,
+                                        "upd",
+                                        LogLevel::Info,
+                                        format!("Запущена установка {tag}"),
+                                    );
+                                    shutdown_done.store(true, Ordering::SeqCst);
+                                    std::process::exit(0);
+                                }
+                                Err(e) => {
+                                    snapshot.write().update_state = UpdateState::Failed(e.clone());
+                                    push_log(&logs, "upd", LogLevel::Error, e);
+                                }
+                            }
+                        }
                     }
                     UiAction::RelaunchElevated => {
                         if let Err(e) = relaunch_elevated() {
@@ -837,6 +1262,7 @@ async fn run_backend_loop(
                             }
                             stop_connection(&mut runner, &mut telemetry, &mut conn_state, &mut connected_since, &mut connected_server, &mut active_proxy_map);
                             runner.stop_zapret();
+                            shutdown_done.store(true, Ordering::SeqCst);
                             std::process::exit(0);
                         }
                     }
@@ -848,6 +1274,7 @@ async fn run_backend_loop(
                         }
                         stop_connection(&mut runner, &mut telemetry, &mut conn_state, &mut connected_since, &mut connected_server, &mut active_proxy_map);
                         runner.stop_zapret();
+                        shutdown_done.store(true, Ordering::SeqCst);
                         break;
                     }
                 }

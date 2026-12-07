@@ -11,7 +11,7 @@ use crate::icons::{IconKind, paint_country_flag_circle, paint_icon};
 use crate::theme::{ThemePalette, font_body, font_body_sb, font_display, font_mono};
 use crate::widgets::{
     accent_pill_button, circle_glass_button, format_duration, format_rate, frosted_card,
-    glass_pill_button, lerp_color, muted_pill_button, nested_card, odometer_text, status_dot,
+    glass_pill_button, lerp_color, muted_pill_button, nested_card, smooth_u64, status_dot,
     toggle_switch,
 };
 
@@ -339,15 +339,31 @@ pub fn render(
                             );
                             let main_btn_w = (ui.available_width() - 56.0).max(120.0);
                             if is_active {
-                                if muted_pill_button(
+                                let disc_resp = muted_pill_button(
                                     ui,
                                     theme,
                                     "Отключить",
                                     font_body_sb(14.0),
                                     vec2(main_btn_w, 46.0),
-                                )
-                                .clicked()
-                                {
+                                );
+                                if snap.connection == ConnectionState::Connecting {
+                                    // Smooth breathing shimmer sweep while Citrus negotiates handshake
+                                    let t = ui.ctx().input(|i| i.time);
+                                    let pulse = 0.5 + 0.5 * (t as f32 * 4.2).sin();
+                                    let sweep_alpha = (18.0 + 26.0 * pulse) as u8;
+                                    ui.painter().rect_filled(
+                                        disc_resp.rect,
+                                        CornerRadius::same(14),
+                                        egui::Color32::from_rgba_unmultiplied(
+                                            theme.accent.r(),
+                                            theme.accent.g(),
+                                            theme.accent.b(),
+                                            sweep_alpha,
+                                        ),
+                                    );
+                                    ui.ctx().request_repaint();
+                                }
+                                if disc_resp.clicked() {
                                     let _ = tx.send(UiAction::Disconnect);
                                 }
                             } else if snap.nodes.is_empty() {
@@ -697,14 +713,16 @@ pub fn render(
                         ui.spacing_mut().item_spacing.x = 4.0;
                         match delay_val {
                             Some(ms) => {
-                                let num = ms.to_string();
-                                odometer_text(
-                                    ui,
-                                    Id::new("home-odo-ping"),
-                                    &num,
+                                let ms_smooth = smooth_u64(
+                                    ui.ctx(),
+                                    Id::new("home-smooth-ping"),
                                     ms as u64,
-                                    font_mono(26.0),
-                                    theme.text_primary,
+                                    14.0,
+                                );
+                                ui.label(
+                                    RichText::new(ms_smooth.to_string())
+                                        .font(font_mono(26.0))
+                                        .color(delay_col),
                                 );
                                 ui.label(
                                     RichText::new("ms")

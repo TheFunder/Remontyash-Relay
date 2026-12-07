@@ -526,6 +526,22 @@ struct OdoSlotState {
 
 static ODO_STATE: OnceLock<Mutex<HashMap<Id, OdoSlotState>>> = OnceLock::new();
 
+/// Frame-rate independent EMA interpolator for numeric counters (latency ms, speeds, byte totals).
+pub fn smooth_u64(ctx: &egui::Context, id: Id, target: u64, speed: f64) -> u64 {
+    let dt = ctx.input(|i| i.unstable_dt).min(0.05) as f64;
+    let target_f = target as f64;
+    let mut cur = ctx.data(|d| d.get_temp::<f64>(id)).unwrap_or(target_f);
+    if (target_f - cur).abs() > 0.8 {
+        cur += (target_f - cur) * (1.0 - (-dt * speed).exp());
+        ctx.request_repaint();
+    } else {
+        cur = target_f;
+    }
+    ctx.data_mut(|d| d.insert_temp(id, cur));
+    cur.round().max(0.0) as u64
+}
+
+#[allow(dead_code)]
 pub fn odometer_text(
     ui: &mut Ui,
     id: Id,
@@ -692,17 +708,17 @@ pub struct AnnouncementData {
 impl Default for AnnouncementData {
     fn default() -> Self {
         Self {
-            id: "v2.0.2-winterrem".to_string(),
-            eyebrow: "ДОБРО ПОЖАЛОВАТЬ • V2.0.2 (WINTERREM)".to_string(),
-            title: "Remontyash Relay 2.0.2".to_string(),
-            description: "Зимнее обновление (winterrem): плавная скорость канала, анимированная Рем на панели и живой снегопад с накоплением сугробов.".to_string(),
+            id: "v2.0.3-support".to_string(),
+            eyebrow: "ДОБРО ПОЖАЛОВАТЬ • V2.0.3 (SUPPORT)".to_string(),
+            title: "Remontyash Relay v2.0.3 (support)".to_string(),
+            description: "Стабильность, скорость и автообновление (support): универсальные подписки, точный трафик приложений, мгновенный пинг узла и автоустановка релизов.".to_string(),
             items: vec![
-                "Анимированный маскот Рем с прозрачным фоном в углу главного экрана (вкл/выкл в Настройках).".to_string(),
-                "Многослойный снегопад с метелями и 5-часовым накоплением сугробов снизу окна.".to_string(),
-                "Плавная EMA-анимация цифр скорости канала без скачков и обрезки + мини-игры по кнопке ✦.".to_string(),
-                "Чистый старт, ядро Citrus, встроенный Zapret 2.0.0 и автопроверка обновлений.".to_string(),
+                "Совместимость с панелями Mikan, Marzban, Remnawave, 3x-ui, Sing-Box и протоколами TUIC, WireGuard, AnyTLS, SOCKS5.".to_string(),
+                "Непрерывный контроль пинга, авто-переключение при сбое и накопительный трафик реальных процессов без потерь.".to_string(),
+                "Автоматическое скачивание обновлений внутри приложения с установкой в один клик и быстрый автозапуск Windows.".to_string(),
+                "Шестиконечные снежинки и 5-часовые сугробы без сбоев при ресайзе/сворачивании, скользящий сайдбар и безопасный выход из трея.".to_string(),
             ],
-            footer_version: "BUILD 2.0.2 (WINTERREM) • THEFUNDER".to_string(),
+            footer_version: "BUILD 2.0.3 (SUPPORT) • THEFUNDER".to_string(),
         }
     }
 }

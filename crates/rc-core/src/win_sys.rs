@@ -1,13 +1,106 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::{APP_DISPLAY_NAME, MIXED_PROXY_PORT};
+use crate::{APP_DISPLAY_NAME, CLASH_API_ADDR, CLASH_API_SECRET, MIXED_PROXY_PORT};
 
 static PROXY_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Panic-safe & exit-safe rollback for Windows System Proxy settings.
+/// Synchronous TCP emergency teardown of Citrus TUN (`PATCH /configs` -> `tun.enable: false`
+/// and `DELETE /connections`) safe to run inside panic hooks, console control handlers, and exit paths.
+fn emergency_sync_disable_tun() {
+    use std::io::Write;
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    let Ok(addr) = CLASH_API_ADDR.parse::<SocketAddr>() else {
+        return;
+    };
+    let patch_body = "{\"tun\":{\"enable\":false}}";
+    let req1 = format!(
+        "PATCH /configs HTTP/1.1\r\nHost: {CLASH_API_ADDR}\r\nAuthorization: Bearer {CLASH_API_SECRET}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{patch_body}",
+        patch_body.len()
+    );
+    if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(180)) {
+        let _ = s.set_write_timeout(Some(Duration::from_millis(200)));
+        let _ = s.write_all(req1.as_bytes());
+        let _ = s.flush();
+    }
+    let req2 = format!(
+        "DELETE /connections HTTP/1.1\r\nHost: {CLASH_API_ADDR}\r\nAuthorization: Bearer {CLASH_API_SECRET}\r\nConnection: close\r\n\r\n"
+    );
+    if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(150)) {
+        let _ = s.set_write_timeout(Some(Duration::from_millis(150)));
+        let _ = s.write_all(req2.as_bytes());
+        let _ = s.flush();
+    }
+}
+
+/// Panic-safe, signal-safe & exit-safe rollback for Windows System Proxy settings and active Citrus TUN routes.
 pub fn emergency_cleanup() {
+    emergency_sync_disable_tun();
     if PROXY_ACTIVE.swap(false, Ordering::SeqCst) {
         let _ = disable_system_proxy();
+    } else {
+        cleanup_stale_proxy_on_startup();
+    }
+}
+
+/// Registers OS shutdown / logoff / Ctrl+C console control cleanup on Windows.
+pub fn install_shutdown_handler() {
+    #[cfg(windows)]
+    {
+        imp::install_console_ctrl_handler();
+    }
+}
+
+/// Returns whether zero-delay Windows Task Scheduler autostart is enabled.
+pub fn is_autostart_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        imp::is_autostart_enabled()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Enables or disables zero-delay Windows logon autostart (`RemontyashRelayAutostart` Task Scheduler task).
+pub fn set_autostart(enable: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        imp::set_autostart(enable)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enable;
+        Ok(())
+    }
+}
+
+/// Launches the downloaded Inno Setup update installer in silent upgrade + auto-restart mode.
+pub fn launch_update_installer(installer_path: &str) -> Result<(), String> {
+    let p = std::path::Path::new(installer_path);
+    if !p.is_file() {
+        return Err("Файл установщика обновления не найден".to_string());
+    }
+    #[cfg(windows)]
+    {
+        use std::process::Command;
+        Command::new(p)
+            .args([
+                "/SP-",
+                "/SILENT",
+                "/CLOSEAPPLICATIONS",
+                "/RESTARTAPPLICATIONS",
+            ])
+            .spawn()
+            .map_err(|e| format!("Не удалось запустить установщик обновления: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = p;
+        Err("Доступно только в Windows".to_string())
     }
 }
 
@@ -194,6 +287,7 @@ mod imp {
         CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JobObjectExtendedLimitInformation, SetInformationJobObject,
@@ -488,5 +582,141 @@ mod imp {
             }
             Ok(())
         }
+    }
+
+    const AUTOSTART_TASK_NAME: &str = "RemontyashRelayAutostart";
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    unsafe extern "system" fn console_ctrl_cb(_ctrl_type: u32) -> i32 {
+        super::emergency_cleanup();
+        0
+    }
+
+    pub fn install_console_ctrl_handler() {
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(console_ctrl_cb), 1);
+        }
+    }
+
+    pub fn is_autostart_enabled() -> bool {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("schtasks")
+            .args(["/Query", "/TN", AUTOSTART_TASK_NAME])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    fn xml_escape(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    }
+
+    pub fn set_autostart(enable: bool) -> Result<(), String> {
+        use std::os::windows::process::CommandExt;
+
+        if !enable {
+            let out = std::process::Command::new("schtasks")
+                .args(["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            // Clear any legacy Run registry entry as well.
+            let _ = std::process::Command::new("reg")
+                .args([
+                    "delete",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "RemontyashRelay",
+                    "/f",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            if let Ok(o) = out {
+                if !o.status.success() {
+                    let err = String::from_utf8_lossy(&o.stderr);
+                    if !err.contains("cannot find") && !err.contains("не удается") && !err.trim().is_empty() {
+                        return Err(format!("Не удалось отключить автозапуск: {}", err.trim()));
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        let exe = std::env::current_exe().map_err(|e| format!("Не найден путь exe: {e}"))?;
+        let exe_str = xml_escape(&exe.to_string_lossy());
+        let work_dir = exe
+            .parent()
+            .map(|p| xml_escape(&p.to_string_lossy()))
+            .unwrap_or_default();
+
+        // Zero-delay Task Scheduler XML (`Delay=PT0S`, `HighestAvailable` avoids UAC dialog on logon).
+        let xml = format!(
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n",
+                "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n",
+                "  <Triggers>\r\n",
+                "    <LogonTrigger>\r\n",
+                "      <Enabled>true</Enabled>\r\n",
+                "      <Delay>PT0S</Delay>\r\n",
+                "    </LogonTrigger>\r\n",
+                "  </Triggers>\r\n",
+                "  <Principals>\r\n",
+                "    <Principal id=\"Author\">\r\n",
+                "      <LogonType>InteractiveToken</LogonType>\r\n",
+                "      <RunLevel>HighestAvailable</RunLevel>\r\n",
+                "    </Principal>\r\n",
+                "  </Principals>\r\n",
+                "  <Settings>\r\n",
+                "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n",
+                "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n",
+                "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n",
+                "    <AllowHardTerminate>false</AllowHardTerminate>\r\n",
+                "    <StartWhenAvailable>true</StartWhenAvailable>\r\n",
+                "    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n",
+                "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n",
+                "    <Priority>4</Priority>\r\n",
+                "  </Settings>\r\n",
+                "  <Actions Context=\"Author\">\r\n",
+                "    <Exec>\r\n",
+                "      <Command>\"{exe}\"</Command>\r\n",
+                "      <Arguments>--autostart</Arguments>\r\n",
+                "      <WorkingDirectory>{dir}</WorkingDirectory>\r\n",
+                "    </Exec>\r\n",
+                "  </Actions>\r\n",
+                "</Task>\r\n"
+            ),
+            exe = exe_str,
+            dir = work_dir,
+        );
+
+        let xml_path = crate::paths::runtime_dir().join("autostart_task.xml");
+        if let Some(parent) = xml_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let utf16: Vec<u8> = std::iter::once(0xFEFF_u16)
+            .chain(xml.encode_utf16())
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        std::fs::write(&xml_path, utf16)
+            .map_err(|e| format!("Не удалось записать XML задачи автозапуска: {e}"))?;
+
+        let xml_arg = xml_path.to_string_lossy().to_string();
+        let out = std::process::Command::new("schtasks")
+            .args(["/Create", "/TN", AUTOSTART_TASK_NAME, "/XML", &xml_arg, "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Ошибка запуска schtasks: {e}"))?;
+        let _ = std::fs::remove_file(&xml_path);
+
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "Не удалось создать задачу автозапуска (проверьте UAC): {}",
+                stderr.trim()
+            ));
+        }
+        Ok(())
     }
 }

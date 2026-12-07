@@ -1,10 +1,13 @@
 use std::sync::mpsc::Sender;
 
-use egui::{Align, Layout, OpenUrl, RichText, ScrollArea, Ui, vec2};
+use egui::{Align, Id, Layout, RichText, ScrollArea, Ui, vec2};
 use rc_core::{APP_DISPLAY_NAME, APP_VERSION, GITHUB_REPO, UiAction, UiSnapshot, UpdateState};
 
 use crate::theme::{ThemePalette, font_body, font_body_sb, font_display, font_mono};
-use crate::widgets::{accent_pill_button, frosted_card, glass_pill_button, nested_card, status_dot};
+use crate::widgets::{
+    accent_pill_button, format_bytes, frosted_card, glass_pill_button, nested_card,
+    smooth_progress_bar, status_dot,
+};
 
 pub fn render(ui: &mut Ui, theme: &ThemePalette, snap: &UiSnapshot, tx: &Sender<UiAction>) {
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -30,21 +33,28 @@ pub fn render(ui: &mut Ui, theme: &ThemePalette, snap: &UiSnapshot, tx: &Sender<
                             .color(theme.text_primary),
                     );
                     ui.label(
-                        RichText::new(format!("Источник обновлений: github.com/{GITHUB_REPO}"))
-                            .font(font_body(12.5))
-                            .color(theme.text_secondary),
+                        RichText::new(format!(
+                            "Автообновление из github.com/{GITHUB_REPO} (фон + 4 ч)"
+                        ))
+                        .font(font_body(12.5))
+                        .color(theme.text_secondary),
                     );
                 });
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let checking = snap.update_state == UpdateState::Checking;
-                    let label = if checking {
-                        "Проверка..."
-                    } else {
-                        "Проверить обновления"
+                    let busy = matches!(
+                        snap.update_state,
+                        UpdateState::Checking
+                            | UpdateState::Downloading { .. }
+                            | UpdateState::Installing { .. }
+                    );
+                    let label = match &snap.update_state {
+                        UpdateState::Checking => "Проверка...",
+                        UpdateState::Downloading { .. } => "Загрузка...",
+                        UpdateState::Installing { .. } => "Установка...",
+                        _ => "Проверить обновления",
                     };
-                    if accent_pill_button(ui, theme, label, vec2(182.0, 38.0)).clicked()
-                        && !checking
+                    if accent_pill_button(ui, theme, label, vec2(182.0, 38.0)).clicked() && !busy
                     {
                         let _ = tx.send(UiAction::CheckUpdates);
                     }
@@ -59,7 +69,7 @@ pub fn render(ui: &mut Ui, theme: &ThemePalette, snap: &UiSnapshot, tx: &Sender<
                         status_dot(ui, theme.text_muted);
                         ui.label(
                             RichText::new(
-                                "Нажмите «Проверить обновления» для проверки нового релиза.",
+                                "Фоновая проверка включена: приложение само находит и загружает новые версии.",
                             )
                             .font(font_body(13.0))
                             .color(theme.text_secondary),
@@ -76,6 +86,97 @@ pub fn render(ui: &mut Ui, theme: &ThemePalette, snap: &UiSnapshot, tx: &Sender<
                         );
                     });
                 }
+                UpdateState::UpToDate { version } => {
+                    ui.horizontal(|ui| {
+                        status_dot(ui, theme.accent);
+                        ui.label(
+                            RichText::new(format!("Установлена актуальная версия (v{version})."))
+                                .font(font_body(13.0))
+                                .color(theme.accent),
+                        );
+                    });
+                }
+                UpdateState::Downloading {
+                    tag,
+                    progress_pct,
+                    downloaded,
+                    total,
+                } => {
+                    ui.horizontal(|ui| {
+                        status_dot(ui, theme.accent);
+                        ui.label(
+                            RichText::new(format!(
+                                "Загрузка обновления {tag} ({progress_pct}%)..."
+                            ))
+                            .font(font_body_sb(13.5))
+                            .color(theme.accent),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let size_txt = if *total > 0 {
+                                format!("{} / {}", format_bytes(*downloaded), format_bytes(*total))
+                            } else {
+                                format_bytes(*downloaded)
+                            };
+                            ui.label(
+                                RichText::new(size_txt)
+                                    .font(font_mono(11.5))
+                                    .color(theme.text_secondary),
+                            );
+                        });
+                    });
+                    ui.add_space(10.0);
+                    smooth_progress_bar(
+                        ui,
+                        Id::new("updates-dl-bar"),
+                        theme,
+                        (*progress_pct as f32 / 100.0).clamp(0.0, 1.0),
+                        theme.accent,
+                        6.0,
+                    );
+                }
+                UpdateState::Downloaded { tag, notes, .. } => {
+                    ui.horizontal(|ui| {
+                        status_dot(ui, theme.accent);
+                        ui.label(
+                            RichText::new(format!(
+                                "Обновление {tag} загружено и готово к установке (установлена v{APP_VERSION})"
+                            ))
+                            .font(font_body_sb(13.5))
+                            .color(theme.accent),
+                        );
+                    });
+                    if !notes.trim().is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(notes.trim())
+                                .font(font_body(12.5))
+                                .color(theme.text_secondary),
+                        );
+                    }
+                    ui.add_space(12.0);
+                    if accent_pill_button(
+                        ui,
+                        theme,
+                        "Установить обновление",
+                        vec2(210.0, 36.0),
+                    )
+                    .clicked()
+                    {
+                        let _ = tx.send(UiAction::InstallDownloadedUpdate);
+                    }
+                }
+                UpdateState::Installing { tag } => {
+                    ui.horizontal(|ui| {
+                        status_dot(ui, theme.accent);
+                        ui.label(
+                            RichText::new(format!(
+                                "Запускаем установщик {tag} — приложение автоматически перезапустится..."
+                            ))
+                            .font(font_body_sb(13.0))
+                            .color(theme.accent),
+                        );
+                    });
+                }
                 UpdateState::Failed(msg) => {
                     ui.horizontal(|ui| {
                         status_dot(ui, theme.danger);
@@ -85,48 +186,11 @@ pub fn render(ui: &mut Ui, theme: &ThemePalette, snap: &UiSnapshot, tx: &Sender<
                                 .color(theme.danger),
                         );
                     });
-                }
-                UpdateState::Ready(info) => {
-                    if info.has_update {
-                        ui.horizontal(|ui| {
-                            status_dot(ui, theme.accent);
-                            ui.label(
-                                RichText::new(format!(
-                                    "Доступно обновление {} (установлена v{})",
-                                    info.tag, info.current_version
-                                ))
-                                .font(font_body_sb(13.5))
-                                .color(theme.accent),
-                            );
-                        });
-                        if !info.notes.trim().is_empty() {
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new(info.notes.trim())
-                                    .font(font_body(12.5))
-                                    .color(theme.text_secondary),
-                            );
-                        }
-                        ui.add_space(10.0);
-                        if let Some(dl) = info.asset_url.as_ref().or(Some(&info.release_url)) {
-                            if glass_pill_button(ui, theme, "Скачать релиз", vec2(150.0, 32.0))
-                                .clicked()
-                            {
-                                ui.ctx().open_url(OpenUrl::new_tab(dl));
-                            }
-                        }
-                    } else {
-                        ui.horizontal(|ui| {
-                            status_dot(ui, theme.accent);
-                            ui.label(
-                                RichText::new(format!(
-                                    "Установлена актуальная версия ({}).",
-                                    info.tag
-                                ))
-                                .font(font_body(13.0))
-                                .color(theme.accent),
-                            );
-                        });
+                    ui.add_space(10.0);
+                    if glass_pill_button(ui, theme, "Повторить проверку", vec2(176.0, 32.0))
+                        .clicked()
+                    {
+                        let _ = tx.send(UiAction::CheckUpdates);
                     }
                 }
             });

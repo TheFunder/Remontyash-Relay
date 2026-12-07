@@ -130,6 +130,11 @@ pub enum Protocol {
     Hysteria2,
     Trojan,
     Shadowsocks,
+    Tuic,
+    WireGuard,
+    Anytls,
+    Socks5,
+    Http,
 }
 
 impl Protocol {
@@ -139,6 +144,11 @@ impl Protocol {
             Protocol::Hysteria2 => "HY2",
             Protocol::Trojan => "TROJAN",
             Protocol::Shadowsocks => "SS",
+            Protocol::Tuic => "TUIC",
+            Protocol::WireGuard => "WG",
+            Protocol::Anytls => "ANYTLS",
+            Protocol::Socks5 => "SOCKS5",
+            Protocol::Http => "HTTP",
         }
     }
 }
@@ -172,6 +182,8 @@ pub struct ServerNode {
     pub id: String,
     pub name: String,
     pub group: String,
+    #[serde(default)]
+    pub sub_id: Option<String>,
     pub country_code: Option<String>,
     pub protocol: Protocol,
     pub server: String,
@@ -194,6 +206,8 @@ pub struct ServerNode {
     pub cipher: Option<String>,
     #[serde(default)]
     pub raw_proxy_config: Option<serde_json::Value>,
+    #[serde(default)]
+    pub extra_params: Option<serde_json::Map<String, serde_json::Value>>,
     pub delay_ms: Option<u32>,
     pub raw_uri: Option<String>,
 }
@@ -236,6 +250,8 @@ pub struct AppSettings {
     pub selected_zapret_preset: String,
     pub auto_connect_on_start: bool,
     pub start_minimized: bool,
+    #[serde(default)]
+    pub auto_start_with_windows: bool,
     pub game_filter: bool,
     #[serde(default)]
     pub favorite_server_ids: Vec<String>,
@@ -265,6 +281,7 @@ impl Default for AppSettings {
             selected_zapret_preset: "general".to_string(),
             auto_connect_on_start: false,
             start_minimized: false,
+            auto_start_with_windows: false,
             game_filter: true,
             favorite_server_ids: Vec::new(),
             seen_announcement_id: None,
@@ -341,7 +358,23 @@ pub enum UpdateState {
     #[default]
     Idle,
     Checking,
-    Ready(UpdateInfo),
+    UpToDate {
+        version: String,
+    },
+    Downloading {
+        tag: String,
+        progress_pct: u8,
+        downloaded: u64,
+        total: u64,
+    },
+    Downloaded {
+        tag: String,
+        installer_path: String,
+        notes: String,
+    },
+    Installing {
+        tag: String,
+    },
     Failed(String),
 }
 
@@ -394,6 +427,7 @@ pub enum UiAction {
     SetSnowEnabled(bool),
     SetAutoConnect(bool),
     SetStartMinimized(bool),
+    SetAutoStart(bool),
     SetGameFilter(bool),
     ToggleZapret(bool),
     SelectZapretPreset(String),
@@ -402,6 +436,7 @@ pub enum UiAction {
     ResetSystemProxy,
     OpenDataDir,
     CheckUpdates,
+    InstallDownloadedUpdate,
     RelaunchElevated,
     Shutdown,
 }

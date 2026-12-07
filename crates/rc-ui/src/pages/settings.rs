@@ -3,7 +3,7 @@ use std::sync::mpsc::Sender;
 use egui::{Align, Id, Label, Layout, RichText, ScrollArea, Ui, vec2};
 use rc_core::{
     APP_VERSION, BackdropPreset, CLASH_API_ADDR, ConnectionMode, ConnectionState,
-    MIXED_PROXY_PORT, RoutingMode, UiAction, UiSnapshot, UpdateState, paths,
+    MIXED_PROXY_PORT, RoutingMode, UiAction, UiSnapshot, paths,
 };
 
 use crate::theme::{ThemePalette, font_body, font_body_sb, font_display, font_mono};
@@ -287,6 +287,40 @@ fn render_startup(
                     {
                         let _ = tx.send(UiAction::SetAutoConnect(
                             !snap.settings.auto_connect_on_start,
+                        ));
+                    }
+                });
+            });
+        });
+
+        ui.add_space(8.0);
+        nested_card(ui, theme, 16.0, 14, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Быстрый автозапуск вместе с Windows")
+                            .font(font_body(13.5))
+                            .color(theme.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Мгновенный запуск при входе в систему через Планировщик задач (0 сек)",
+                        )
+                        .font(font_body(11.5))
+                        .color(theme.text_secondary),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if toggle_switch(
+                        ui,
+                        Id::new("set-autostart"),
+                        theme,
+                        snap.settings.auto_start_with_windows,
+                    )
+                    .clicked()
+                    {
+                        let _ = tx.send(UiAction::SetAutoStart(
+                            !snap.settings.auto_start_with_windows,
                         ));
                     }
                 });
@@ -597,7 +631,7 @@ fn render_core_zapret(
 fn render_advanced(
     ui: &mut Ui,
     theme: &ThemePalette,
-    snap: &UiSnapshot,
+    _snap: &UiSnapshot,
     tx: &Sender<UiAction>,
 ) {
     frosted_card(ui, theme, 22.0, 18, |ui| {
@@ -647,38 +681,6 @@ fn render_advanced(
                     if glass_pill_button(ui, theme, "Сбросить прокси", vec2(142.0, 30.0)).clicked()
                     {
                         let _ = tx.send(UiAction::ResetSystemProxy);
-                    }
-                });
-            });
-        });
-
-        ui.add_space(8.0);
-        nested_card(ui, theme, 16.0, 14, |ui| {
-            ui.horizontal(|ui| {
-                let upd_lbl = match &snap.update_state {
-                    UpdateState::Checking => "Проверка обновлений...",
-                    UpdateState::Ready(info) if info.has_update => "Доступна новая версия",
-                    UpdateState::Ready(_) => "Установлена актуальная версия",
-                    UpdateState::Failed(_) => "Не удалось проверить обновления",
-                    UpdateState::Idle => "Проверка обновлений GitHub",
-                };
-                ui.label(
-                    RichText::new(upd_lbl)
-                        .font(font_body(13.5))
-                        .color(theme.text_primary),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let checking = matches!(snap.update_state, UpdateState::Checking);
-                    if glass_pill_button(
-                        ui,
-                        theme,
-                        if checking { "Проверка..." } else { "Проверить" },
-                        vec2(142.0, 30.0),
-                    )
-                    .clicked()
-                        && !checking
-                    {
-                        let _ = tx.send(UiAction::CheckUpdates);
                     }
                 });
             });

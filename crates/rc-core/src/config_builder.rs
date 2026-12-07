@@ -34,6 +34,13 @@ pub fn build_citrus_config(
         if id_to_name.contains_key(&node.id) {
             continue;
         }
+        if node.raw_proxy_config.as_ref().is_some_and(|v| {
+            v.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("vmess"))
+        }) {
+            continue;
+        }
         let base_name = if node.name.trim().is_empty() {
             format!("{}:{}", node.server, node.port)
         } else {
@@ -85,7 +92,7 @@ pub fn build_citrus_config(
         "secret": CLASH_API_SECRET,
         "geodata-mode": true,
         "geo-auto-update": false,
-        "find-process-mode": "strict",
+        "find-process-mode": "always",
         "profile": {
             "store-selected": false,
             "store-fake-ip": false
@@ -324,6 +331,96 @@ pub fn node_to_citrus_proxy_named(node: &ServerNode, unique_name: &str) -> Value
                 json!(node.cipher.as_deref().unwrap_or("aes-256-gcm")),
             );
             m.insert("password".into(), json!(node.credential));
+        }
+        Protocol::Tuic => {
+            m.insert("type".into(), json!("tuic"));
+            m.insert("uuid".into(), json!(node.credential));
+            if let Some(pw) = &node.cipher {
+                if !pw.is_empty() {
+                    m.insert("password".into(), json!(pw));
+                }
+            }
+            if let Some(sni) = &node.sni {
+                m.insert("sni".into(), json!(sni));
+            }
+            if !node.alpn.is_empty() {
+                m.insert("alpn".into(), json!(node.alpn));
+            }
+            if node.skip_cert_verify {
+                m.insert("skip-cert-verify".into(), json!(true));
+            }
+            m.insert("congestion-controller".into(), json!("bbr"));
+            m.insert("udp-relay-mode".into(), json!("native"));
+        }
+        Protocol::WireGuard => {
+            m.insert("type".into(), json!("wireguard"));
+            m.insert("private-key".into(), json!(node.credential));
+            if let Some(pub_k) = node
+                .reality
+                .as_ref()
+                .map(|r| r.public_key.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                m.insert("public-key".into(), json!(pub_k));
+            }
+            m.insert("remote-dns-resolve".into(), json!(true));
+        }
+        Protocol::Anytls => {
+            m.insert("type".into(), json!("anytls"));
+            m.insert("password".into(), json!(node.credential));
+            if let Some(sni) = &node.sni {
+                m.insert("sni".into(), json!(sni));
+            }
+            if let Some(fp) = &node.fingerprint {
+                m.insert("client-fingerprint".into(), json!(fp));
+            }
+            if node.skip_cert_verify {
+                m.insert("skip-cert-verify".into(), json!(true));
+            }
+            if !node.alpn.is_empty() {
+                m.insert("alpn".into(), json!(node.alpn));
+            }
+        }
+        Protocol::Socks5 => {
+            m.insert("type".into(), json!("socks5"));
+            if let Some(user) = node.flow.as_deref().filter(|s| !s.is_empty()) {
+                m.insert("username".into(), json!(user));
+            }
+            if !node.credential.is_empty() {
+                m.insert("password".into(), json!(node.credential));
+            }
+            if node.tls {
+                m.insert("tls".into(), json!(true));
+            }
+            if node.skip_cert_verify {
+                m.insert("skip-cert-verify".into(), json!(true));
+            }
+        }
+        Protocol::Http => {
+            m.insert("type".into(), json!("http"));
+            if let Some(user) = node.flow.as_deref().filter(|s| !s.is_empty()) {
+                m.insert("username".into(), json!(user));
+            }
+            if !node.credential.is_empty() {
+                m.insert("password".into(), json!(node.credential));
+            }
+            if node.tls {
+                m.insert("tls".into(), json!(true));
+            }
+            if let Some(sni) = &node.sni {
+                m.insert("sni".into(), json!(sni));
+            }
+            if node.skip_cert_verify {
+                m.insert("skip-cert-verify".into(), json!(true));
+            }
+        }
+    }
+
+    if let Some(extra) = &node.extra_params {
+        for (k, v) in extra {
+            if k != "name" && k != "tag" && !m.contains_key(k) {
+                m.insert(k.clone(), v.clone());
+            }
         }
     }
 
