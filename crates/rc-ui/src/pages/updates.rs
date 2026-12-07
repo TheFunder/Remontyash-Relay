@@ -70,7 +70,7 @@ pub fn render(ui: &mut Ui, theme: &ThemePalette, snap: &UiSnapshot, tx: &Sender<
                     ui.horizontal(|ui| {
                         status_dot(ui, theme.warn);
                         ui.label(
-                            RichText::new("Проверка релизов TheFunder/RemontyashConnect...")
+                            RichText::new(format!("Проверка релизов {GITHUB_REPO}..."))
                                 .font(font_body(13.0))
                                 .color(theme.text_secondary),
                         );

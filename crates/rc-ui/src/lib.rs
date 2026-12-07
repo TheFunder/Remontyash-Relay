@@ -66,6 +66,7 @@ pub struct RemontyashApp {
     allow_exit: Arc<AtomicBool>,
     announcement: AnnouncementData,
     announcement_open: bool,
+    update_modal_dismissed: bool,
     minigames_state: crate::minigames::MinigamesState,
     rounding_applied: bool,
 }
@@ -87,6 +88,12 @@ impl RemontyashApp {
         visuals.popup_shadow = Shadow::NONE;
         cc.egui_ctx.set_visuals(visuals);
 
+        let announcement = AnnouncementData::default();
+        let announcement_open = snapshot.read().settings.seen_announcement_id.as_deref()
+            != Some(announcement.id.as_str());
+        // Mandatory automatic update check on every launch
+        let _ = tx.send(UiAction::CheckUpdates);
+
         Self {
             snapshot,
             tx,
@@ -96,8 +103,9 @@ impl RemontyashApp {
             servers_state: ServersPageState::default(),
             settings_state: SettingsPageState::default(),
             allow_exit,
-            announcement: AnnouncementData::default(),
-            announcement_open: false,
+            announcement,
+            announcement_open,
+            update_modal_dismissed: false,
             minigames_state: crate::minigames::MinigamesState::default(),
             rounding_applied: false,
         }
@@ -382,6 +390,107 @@ impl eframe::App for RemontyashApp {
             let _ = self
                 .tx
                 .send(UiAction::MarkAnnouncementRead(self.announcement.id.clone()));
+        }
+
+        // Auto-update prompt modal when a newer GitHub release is available
+        if !self.announcement_open && !self.update_modal_dismissed {
+            if let rc_core::UpdateState::Ready(ref info) = snap.update_state {
+                if info.has_update {
+                    let screen = ctx.screen_rect();
+                    egui::Area::new(Id::new("rc-auto-update-backdrop"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(screen.min)
+                        .show(ctx, |ui| {
+                            let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                            ui.painter().rect_filled(
+                                r,
+                                CornerRadius::ZERO,
+                                Color32::from_rgba_unmultiplied(0, 0, 0, 150),
+                            );
+                        });
+                    egui::Area::new(Id::new("rc-auto-update-modal"))
+                        .order(egui::Order::Tooltip)
+                        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                        .show(ctx, |ui| {
+                            egui::Frame::NONE
+                                .fill(theme.modal_bg)
+                                .corner_radius(CornerRadius::same(22))
+                                .stroke(Stroke::NONE)
+                                .inner_margin(egui::Margin::same(22))
+                                .show(ui, |ui| {
+                                    ui.set_width(440.0);
+                                    ui.label(
+                                        egui::RichText::new("ДОСТУПНО ОБНОВЛЕНИЕ")
+                                            .font(crate::theme::font_mono(11.0))
+                                            .color(theme.accent),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Remontyash Relay {}",
+                                            info.tag
+                                        ))
+                                        .font(crate::theme::font_display(19.0))
+                                        .color(theme.text_primary),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Текущая версия: v{} → Новая: {}",
+                                            info.current_version, info.tag
+                                        ))
+                                        .font(crate::theme::font_body(12.5))
+                                        .color(theme.text_secondary),
+                                    );
+                                    if !info.notes.trim().is_empty() {
+                                        ui.add_space(10.0);
+                                        crate::widgets::nested_card(ui, &theme, 14.0, 12, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    info.notes
+                                                        .trim()
+                                                        .chars()
+                                                        .take(360)
+                                                        .collect::<String>(),
+                                                )
+                                                .font(crate::theme::font_body(12.0))
+                                                .color(theme.text_secondary),
+                                            );
+                                        });
+                                    }
+                                    ui.add_space(14.0);
+                                    ui.horizontal(|ui| {
+                                        let dl = info
+                                            .asset_url
+                                            .as_ref()
+                                            .unwrap_or(&info.release_url);
+                                        if crate::widgets::accent_pill_button(
+                                            ui,
+                                            &theme,
+                                            "Скачать обновление",
+                                            vec2(190.0, 38.0),
+                                        )
+                                        .clicked()
+                                        {
+                                            ctx.open_url(egui::OpenUrl::new_tab(dl));
+                                            self.update_modal_dismissed = true;
+                                        }
+                                        ui.add_space(8.0);
+                                        if crate::widgets::glass_pill_button(
+                                            ui,
+                                            &theme,
+                                            "Позже",
+                                            vec2(100.0, 38.0),
+                                        )
+                                        .clicked()
+                                        {
+                                            self.update_modal_dismissed = true;
+                                        }
+                                    });
+                                });
+                        });
+                }
+            }
         }
 
         self.minigames_state.show_modal(ctx, &theme);

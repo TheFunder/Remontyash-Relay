@@ -402,13 +402,12 @@ pub enum UiAction {
 pub fn normalize_node_name(raw: &str) -> String {
     let trimmed = raw.trim();
     const LEGACY_PREFIX: &str = "lumen-node-";
-    if trimmed.len() >= LEGACY_PREFIX.len()
-        && trimmed[..LEGACY_PREFIX.len()].eq_ignore_ascii_case(LEGACY_PREFIX)
-    {
-        format!("relay-node-{}", &trimmed[LEGACY_PREFIX.len()..])
-    } else {
-        trimmed.to_string()
+    if let Some(prefix) = trimmed.get(..LEGACY_PREFIX.len()) {
+        if prefix.eq_ignore_ascii_case(LEGACY_PREFIX) {
+            return format!("relay-node-{}", trimmed.get(LEGACY_PREFIX.len()..).unwrap_or(""));
+        }
     }
+    trimmed.to_string()
 }
 
 /// Cleans a node name for display and storage:
@@ -435,37 +434,52 @@ pub fn clean_node_display_name(raw: &str, country_code: Option<&str>) -> String 
 
     let check_code = |candidate: &str, code: &str| -> Option<String> {
         let up = candidate.to_ascii_uppercase();
-        if up.starts_with('[') && up.len() > code.len() + 2 {
-            let inner = &up[1..];
-            if inner.starts_with(code) && inner[code.len()..].starts_with(']') {
-                let rest = candidate[1 + code.len() + 1..]
-                    .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '|' | ':' | '•'))
-                    .trim();
-                if !rest.is_empty() {
-                    return Some(rest.to_string());
-                }
-            }
-        }
-        if up.starts_with('(') && up.len() > code.len() + 2 {
-            let inner = &up[1..];
-            if inner.starts_with(code) && inner[code.len()..].starts_with(')') {
-                let rest = candidate[1 + code.len() + 1..]
-                    .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '|' | ':' | '•'))
-                    .trim();
-                if !rest.is_empty() {
-                    return Some(rest.to_string());
-                }
-            }
-        }
-        if up.starts_with(code) && candidate.len() > code.len() {
-            let after = &candidate[code.len()..];
-            if let Some(first_ch) = after.chars().next() {
-                if matches!(first_ch, '-' | '_' | ' ' | '|' | ':' | '•') {
-                    let rest = after
-                        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '|' | ':' | '•'))
+        if let Some(inner) = up.strip_prefix('[') {
+            if inner
+                .strip_prefix(code)
+                .is_some_and(|after_code| after_code.starts_with(']'))
+            {
+                if let Some(rest_raw) = candidate.get(1 + code.len() + 1..) {
+                    let rest = rest_raw
+                        .trim_start_matches(|c: char| {
+                            c.is_whitespace() || matches!(c, '-' | '_' | '|' | ':' | '•')
+                        })
                         .trim();
                     if !rest.is_empty() {
                         return Some(rest.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(inner) = up.strip_prefix('(') {
+            if inner
+                .strip_prefix(code)
+                .is_some_and(|after_code| after_code.starts_with(')'))
+            {
+                if let Some(rest_raw) = candidate.get(1 + code.len() + 1..) {
+                    let rest = rest_raw
+                        .trim_start_matches(|c: char| {
+                            c.is_whitespace() || matches!(c, '-' | '_' | '|' | ':' | '•')
+                        })
+                        .trim();
+                    if !rest.is_empty() {
+                        return Some(rest.to_string());
+                    }
+                }
+            }
+        }
+        if up.starts_with(code) {
+            if let Some(after) = candidate.get(code.len()..) {
+                if let Some(first_ch) = after.chars().next() {
+                    if matches!(first_ch, '-' | '_' | ' ' | '|' | ':' | '•') {
+                        let rest = after
+                            .trim_start_matches(|c: char| {
+                                c.is_whitespace() || matches!(c, '-' | '_' | '|' | ':' | '•')
+                            })
+                            .trim();
+                        if !rest.is_empty() {
+                            return Some(rest.to_string());
+                        }
                     }
                 }
             }

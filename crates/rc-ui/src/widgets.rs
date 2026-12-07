@@ -692,17 +692,17 @@ pub struct AnnouncementData {
 impl Default for AnnouncementData {
     fn default() -> Self {
         Self {
-            id: "v2.0.0".to_string(),
-            eyebrow: "UPDATE V2.0".to_string(),
-            title: "Remontyash Relay 2.0".to_string(),
-            description: "Независимый клиент с чистым ядром, замороженным стеклом и единой векторной системой.".to_string(),
+            id: "v2.0.1-fun".to_string(),
+            eyebrow: "ДОБРО ПОЖАЛОВАТЬ • V2.0.1 (FUN EDITION)".to_string(),
+            title: "Remontyash Relay 2.0.1".to_string(),
+            description: "Добро пожаловать! Чистый и быстрый клиент на Rust с ядром Citrus, встроенным Zapret 2.0.0 и интерфейсом Frosted Glass.".to_string(),
             items: vec![
-                "Живой детерминированный fBm-фон 640×400 с бархатным микрозерном.".to_string(),
-                "Нативная поддержка ядра Citrus (Hysteria 2 Gecko, VLESS REALITY / XHTTP, TUN).".to_string(),
-                "Встроенный Flowseal Zapret 2.0.0 с 24 стратегиями и защитой дочерних процессов.".to_string(),
-                "Автоматическая миграция профиля и безопасный откат системного прокси.".to_string(),
+                "Чистый старт: никаких устаревших серверов — добавьте свою подписку во вкладке «Серверы».".to_string(),
+                "Ядро Citrus (VLESS REALITY / XHTTP, Hysteria 2 Gecko, TUN) и Умный обход (Без РФ).".to_string(),
+                "Встроенный Flowseal Zapret 2.0.0 (24 стратегии) + автоматическая проверка обновлений.".to_string(),
+                "Секретная кнопка ✦ на главном экране открывает мини-игры (Блок Бласт, Змейка) и калькулятор.".to_string(),
             ],
-            footer_version: "BUILD 2.0 • THEFUNDER".to_string(),
+            footer_version: "BUILD 2.0.1 (FUN EDITION) • THEFUNDER".to_string(),
         }
     }
 }

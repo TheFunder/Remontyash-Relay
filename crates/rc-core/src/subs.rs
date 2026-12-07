@@ -1420,6 +1420,27 @@ proxies:
     }
 
     #[test]
+    fn parses_inline_json_clash_yaml_proxies() {
+        let yaml = r#"
+mixed-port: 7890
+proxies:
+  - {"client-fingerprint":"firefox","flow":"xtls-rprx-vision","name":"🇷🇺 RU-Moscow Vis · az.net","network":"tcp","port":44378,"reality-opts":{"public-key":"DW0fuVKfhlPzFwAErRQIGGfAczUQanESAaphuV9BaHc","short-id":"b57264d09e31565a"},"server":"play.femboy.click","servername":"play.femboy.click","tls":true,"type":"vless","udp":true,"uuid":"5218521f-d512-45ce-9602-a61f0da5044f"}
+  - {"name":"🇷🇺 RU-Moscow Hy2 · az.net","password":"5218521f-d512-45ce-9602-a61f0da5044f","port":44378,"server":"play.femboy.click","sni":"play.femboy.click","type":"hysteria2","udp":true}
+  - {"name":"🇹🇭 TH-TH Hy2 · az.net","password":"5218521f-d512-45ce-9602-a61f0da5044f","port":61486,"server":"play.femboy.click","sni":"play.femboy.click","type":"hysteria2","udp":true}
+proxy-groups:
+  - name: PROXY
+"#;
+        let nodes = parse_subscription_payload(yaml, "Port9099Sub");
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes[0].protocol, Protocol::Vless);
+        assert_eq!(nodes[0].port, 44378);
+        assert_eq!(nodes[1].protocol, Protocol::Hysteria2);
+        assert_eq!(nodes[1].port, 44378);
+        assert_eq!(nodes[2].protocol, Protocol::Hysteria2);
+        assert_eq!(nodes[2].port, 61486);
+    }
+
+    #[test]
     fn strips_unicode_flag_and_country_prefix_cleanly() {
         let se = parse_uri(
             "vless://11111111-2222-3333-4444-555555555555@se.example.com:443?security=tls#%F0%9F%87%B8%F0%9F%87%AA%20SE-Stockholm%20XHTTP%20Remontyash",
