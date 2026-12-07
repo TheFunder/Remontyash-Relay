@@ -25,6 +25,7 @@ pub enum SettingsSection {
 #[derive(Default)]
 pub struct SettingsPageState {
     pub section: SettingsSection,
+    pub clear_snow_requested: bool,
 }
 
 pub fn render(
@@ -64,7 +65,7 @@ pub fn render(
         .id_salt("settings-body-scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| match state.section {
-            SettingsSection::General => render_general(ui, theme, snap, tx),
+            SettingsSection::General => render_general(ui, theme, snap, state, tx),
             SettingsSection::Startup => render_startup(ui, theme, snap, tx),
             SettingsSection::Network => render_network(ui, theme, snap, tx),
             SettingsSection::CoreZapret => render_core_zapret(ui, theme, snap, tx),
@@ -76,6 +77,7 @@ fn render_general(
     ui: &mut Ui,
     theme: &ThemePalette,
     snap: &UiSnapshot,
+    state: &mut SettingsPageState,
     tx: &Sender<UiAction>,
 ) {
     frosted_card(ui, theme, 22.0, 18, |ui| {
@@ -184,6 +186,72 @@ fn render_general(
                 });
             });
         });
+
+        ui.add_space(8.0);
+        nested_card(ui, theme, 16.0, 14, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Персонаж Рем в углу главного экрана")
+                        .font(font_body(13.5))
+                        .color(theme.text_primary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if toggle_switch(
+                        ui,
+                        Id::new("set-show-mascot"),
+                        theme,
+                        snap.settings.show_mascot,
+                    )
+                    .clicked()
+                    {
+                        let _ = tx.send(UiAction::SetShowMascot(!snap.settings.show_mascot));
+                    }
+                });
+            });
+        });
+
+        ui.add_space(8.0);
+        nested_card(ui, theme, 16.0, 14, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Зимний снегопад и сугробы")
+                        .font(font_body(13.5))
+                        .color(theme.text_primary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if toggle_switch(
+                        ui,
+                        Id::new("set-snow-enabled"),
+                        theme,
+                        snap.settings.snow_enabled,
+                    )
+                    .clicked()
+                    {
+                        let _ = tx.send(UiAction::SetSnowEnabled(!snap.settings.snow_enabled));
+                    }
+                });
+            });
+        });
+
+        if snap.settings.snow_enabled {
+            ui.add_space(8.0);
+            nested_card(ui, theme, 16.0, 14, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Накопленный снежный покров снизу")
+                            .font(font_body(13.5))
+                            .color(theme.text_primary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if glass_pill_button(ui, theme, "Смести сугробы", vec2(150.0, 32.0))
+                            .clicked()
+                        {
+                            state.clear_snow_requested = true;
+                        }
+                    });
+                });
+            });
+        }
     });
 }
 

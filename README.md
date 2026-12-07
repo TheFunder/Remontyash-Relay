@@ -1,4 +1,4 @@
-# Remontyash Relay v2.0.1 (fun edition)
+# Remontyash Relay v2.0.2 (winterrem)
 
 **Remontyash Relay** — быстрый и компактный десктопный VPN- и DPI-клиент для Windows на Rust (`egui`), построенный с нуля на базе ядра **Citrus** и встроенного **Zapret 2.0.0**.
 
@@ -6,7 +6,7 @@
 
 ---
 
-## Возможности v2.0
+## Возможности v2.0.2 (winterrem)
 
 - **Ядро Citrus (Mihomo / sing-tun):**
   - Поддержка **VLESS (REALITY / XHTTP)**, **Hysteria 2 (включая `obfs=gecko`)**, **Trojan**, **Shadowsocks**.
@@ -19,8 +19,9 @@
   - Российские сайты, банки и локальные сети идут напрямую по базам `GeoIP.dat` / `GeoSite.dat`.
 - **Встроенный Zapret 2.0.0 (`winws2.exe`):**
   - 24 готовые стратегии (`general*.bat`) + `GameFilter` прямо из интерфейса.
-- **Интерфейс Frosted Glass:**
-  - Лёгкий нативный UI на Rust без Electron/WebView2, плавные 120+ FPS анимации, живой процедурный fBm-фон (7 пресетов), нативное скругление Windows 11, виджет задержки узла и виртуальный список серверов.
+- **Интерфейс Frosted Glass (Winterrem):**
+  - Лёгкий нативный UI на Rust без Electron/WebView2, живой fBm-фон (7 пресетов), нативное скругление Windows 11, плавная скорость канала и скрытая панель мини-игр (`✦`).
+  - Анимированный маскот **Рем** с прозрачным фоном на верхней грани панели и динамический зимний снегопад с метелями и 5-часовым накоплением сугробов (настраивается в **Настройки → Интерфейс**).
 - **Надёжность Windows:**
   - Автоматический запрос прав администратора (UAC) для TUN и Zapret.
   - Windows Job Object гарантирует завершение всех дочерних процессов (`citrus.exe`, `winws2.exe`) при закрытии программы.
@@ -29,9 +30,19 @@
 
 ## Установка
 
-1. Скачайте установщик `RemontyashRelay-2.0.1-Setup-windows-x64.exe` со страницы [Releases](https://github.com/TheFunder/Remontyash-Relay/releases).
+1. Скачайте установщик `RemontyashRelay-2.0.2-Setup-windows-x64.exe` со страницы [Releases](https://github.com/TheFunder/Remontyash-Relay/releases).
 2. Запустите установщик и следуйте инструкциям.
 3. При первом запуске добавьте подписку или ссылку на сервер на вкладке **Серверы**.
+
+---
+
+## Свой маскот в `assets/mascot/`
+
+Чтобы заменить кадры маскота на собственное короткое видео с альфа-каналом (PNG-секвенция):
+
+```powershell
+ffmpeg -i rem.mov -vf fps=24 assets/mascot/frame_%03d.png
+```
 
 ---
 
@@ -47,7 +58,7 @@ cargo test --workspace
 python build.py --no-zip
 ```
 
-Готовый установщик появится в `dist/RemontyashRelay-2.0-Setup-windows-x64.exe`.
+Готовый установщик появится в `dist/RemontyashRelay-2.0.2-Setup-windows-x64.exe`.
 
 ---
 

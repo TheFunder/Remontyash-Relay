@@ -241,6 +241,10 @@ pub struct AppSettings {
     pub favorite_server_ids: Vec<String>,
     #[serde(default)]
     pub seen_announcement_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub show_mascot: bool,
+    #[serde(default = "default_true")]
+    pub snow_enabled: bool,
 }
 
 fn default_true() -> bool {
@@ -264,6 +268,8 @@ impl Default for AppSettings {
             game_filter: true,
             favorite_server_ids: Vec::new(),
             seen_announcement_id: None,
+            show_mascot: true,
+            snow_enabled: true,
         }
     }
 }
@@ -384,6 +390,8 @@ pub enum UiAction {
     SetBackdropPreset(BackdropPreset),
     SetBackdropIntensity(u8),
     SetBackdropAnimated(bool),
+    SetShowMascot(bool),
+    SetSnowEnabled(bool),
     SetAutoConnect(bool),
     SetStartMinimized(bool),
     SetGameFilter(bool),

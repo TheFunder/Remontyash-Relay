@@ -3,8 +3,10 @@
 
 pub mod backdrop;
 pub mod icons;
+pub mod mascot;
 pub mod minigames;
 pub mod pages;
+pub mod snow;
 pub mod theme;
 pub mod widgets;
 
@@ -68,6 +70,8 @@ pub struct RemontyashApp {
     announcement_open: bool,
     update_modal_dismissed: bool,
     minigames_state: crate::minigames::MinigamesState,
+    mascot: crate::mascot::MascotPlayer,
+    snow: crate::snow::SnowSystem,
     rounding_applied: bool,
 }
 
@@ -107,6 +111,8 @@ impl RemontyashApp {
             announcement_open,
             update_modal_dismissed: false,
             minigames_state: crate::minigames::MinigamesState::default(),
+            mascot: crate::mascot::MascotPlayer::default(),
+            snow: crate::snow::SnowSystem::new(),
             rounding_applied: false,
         }
     }
@@ -238,7 +244,13 @@ impl eframe::App for RemontyashApp {
             || snap.testing_delays
             || snap.updating_subs
             || (self.tab == NavTab::Traffic && snap.connection == ConnectionState::Connected);
-        let repaint_ms = if needs_fast_repaint { 33 } else { 500 };
+        let repaint_ms = if snap.settings.snow_enabled {
+            16
+        } else if needs_fast_repaint || (snap.settings.show_mascot && self.tab == NavTab::Home) {
+            33
+        } else {
+            500
+        };
         ctx.request_repaint_after(std::time::Duration::from_millis(repaint_ms));
 
         egui::CentralPanel::default()
@@ -254,6 +266,13 @@ impl eframe::App for RemontyashApp {
                     snap.settings.backdrop_intensity,
                     snap.settings.backdrop_animated,
                     &snap.connection,
+                );
+                self.snow.update(dt, full, snap.settings.snow_enabled);
+                self.snow.paint_backdrop_snow(
+                    ui.painter(),
+                    full,
+                    snap.settings.dark_mode,
+                    snap.settings.snow_enabled,
                 );
 
                 let outer_pad = 12.0;
@@ -343,6 +362,7 @@ impl eframe::App for RemontyashApp {
                                         &self.tx,
                                         &mut home_nav,
                                         &mut self.minigames_state,
+                                        &mut self.mascot,
                                     ),
                                     NavTab::Servers => pages::servers::render(
                                         ui,
@@ -361,13 +381,19 @@ impl eframe::App for RemontyashApp {
                                     NavTab::Updates => {
                                         pages::updates::render(ui, &theme, &snap, &self.tx)
                                     }
-                                    NavTab::Settings => pages::settings::render(
-                                        ui,
-                                        &theme,
-                                        &snap,
-                                        &mut self.settings_state,
-                                        &self.tx,
-                                    ),
+                                    NavTab::Settings => {
+                                        pages::settings::render(
+                                            ui,
+                                            &theme,
+                                            &snap,
+                                            &mut self.settings_state,
+                                            &self.tx,
+                                        );
+                                        if self.settings_state.clear_snow_requested {
+                                            self.snow.clear_drifts();
+                                            self.settings_state.clear_snow_requested = false;
+                                        }
+                                    }
                                 }
                             },
                         );
@@ -384,6 +410,13 @@ impl eframe::App for RemontyashApp {
                     },
                 );
             });
+
+        self.snow.paint_foreground_snow_and_drifts(
+            ctx,
+            ctx.screen_rect(),
+            snap.settings.dark_mode,
+            snap.settings.snow_enabled,
+        );
 
         if show_announcement_modal(ctx, &theme, &self.announcement, self.announcement_open) {
             self.announcement_open = false;

@@ -756,6 +756,14 @@ async fn run_backend_loop(
                         cfg.settings.backdrop_animated = v;
                         let _ = save_config(&cfg);
                     }
+                    UiAction::SetShowMascot(v) => {
+                        cfg.settings.show_mascot = v;
+                        let _ = save_config(&cfg);
+                    }
+                    UiAction::SetSnowEnabled(v) => {
+                        cfg.settings.snow_enabled = v;
+                        let _ = save_config(&cfg);
+                    }
                     UiAction::SetAutoConnect(v) => {
                         cfg.settings.auto_connect_on_start = v;
                         let _ = save_config(&cfg);

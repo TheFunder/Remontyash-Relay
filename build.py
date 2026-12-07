@@ -270,7 +270,7 @@ def compile_rust_binary(ico_path: Path) -> Path:
         manifest_file.write_text(
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
             '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">\n'
-            '  <assemblyIdentity version="2.0.0.0" processorArchitecture="amd64" '
+            '  <assemblyIdentity version="2.0.2.0" processorArchitecture="amd64" '
             'name="TheFunder.RemontyashRelay" type="win32"/>\n'
             '  <description>Remontyash Relay</description>\n'
             '  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">\n'
@@ -303,8 +303,8 @@ def compile_rust_binary(ico_path: Path) -> Path:
             f'1 ICON "{ico_escaped}"\n'
             f'1 24 "{manifest_escaped}"\n'
             '1 VERSIONINFO\n'
-            'FILEVERSION 2,0,0,0\n'
-            'PRODUCTVERSION 2,0,0,0\n'
+            'FILEVERSION 2,0,2,0\n'
+            'PRODUCTVERSION 2,0,2,0\n'
             'BEGIN\n'
             '  BLOCK "StringFileInfo"\n'
             '  BEGIN\n'
@@ -312,12 +312,12 @@ def compile_rust_binary(ico_path: Path) -> Path:
             '    BEGIN\n'
             '      VALUE "CompanyName", "TheFunder"\n'
             '      VALUE "FileDescription", "Remontyash Relay"\n'
-            '      VALUE "FileVersion", "2.0.0.0"\n'
+            '      VALUE "FileVersion", "2.0.2.0"\n'
             '      VALUE "InternalName", "RemontyashConnect"\n'
             '      VALUE "LegalCopyright", "Copyright (c) 2026 TheFunder"\n'
             '      VALUE "OriginalFilename", "RemontyashConnect.exe"\n'
             '      VALUE "ProductName", "Remontyash Relay"\n'
-            '      VALUE "ProductVersion", "2.0.0.0"\n'
+            '      VALUE "ProductVersion", "2.0.2.0"\n'
             '    END\n'
             '  END\n'
             '  BLOCK "VarFileInfo"\n'
@@ -375,18 +375,27 @@ def main() -> int:
     built_exe = compile_rust_binary(ico_path)
     shutil.copy2(built_exe, STAGE_DIR / "RemontyashConnect.exe")
 
+    # Bundle animated mascot PNG frames (custom videos can be converted via:
+    # `ffmpeg -i rem.mov -vf fps=24 assets/mascot/frame_%03d.png`)
+    mascot_src = ROOT / "assets" / "mascot"
+    if mascot_src.is_dir():
+        mascot_dst = STAGE_DIR / "assets" / "mascot"
+        shutil.copytree(mascot_src, mascot_dst, dirs_exist_ok=True)
+        cnt = sum(1 for p in mascot_dst.glob("*.png"))
+        print(f"[assets] Staged {cnt} mascot PNG frames -> {mascot_dst}")
+
     iscc = find_iscc()
     iss_path = ROOT / "installer" / "RemontyashRelay.iss"
     print(f"[inno] Compiling {iss_path}")
     subprocess.run([iscc, str(iss_path)], cwd=ROOT, check=True)
 
-    setup_exe = DIST_DIR / "RemontyashRelay-2.0.1-Setup-windows-x64.exe"
+    setup_exe = DIST_DIR / "RemontyashRelay-2.0.2-Setup-windows-x64.exe"
     if not setup_exe.is_file():
         raise FileNotFoundError(f"Installer missing at {setup_exe}")
     print(f"[done] Installer ready: {setup_exe} ({setup_exe.stat().st_size:,} B)")
 
     if not args.no_zip:
-        zip_out = shutil.make_archive(str(DIST_DIR / "RemontyashRelay-2.0-windows-x64"), "zip", STAGE_DIR)
+        zip_out = shutil.make_archive(str(DIST_DIR / "RemontyashRelay-2.0.2-windows-x64"), "zip", STAGE_DIR)
         print(f"[done] Portable archive: {zip_out}")
 
     return 0

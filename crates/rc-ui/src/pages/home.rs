@@ -30,9 +30,16 @@ pub fn render(
     tx: &Sender<UiAction>,
     nav: &mut HomeNavRequests,
     minigames: &mut crate::minigames::MinigamesState,
+    mascot: &mut crate::mascot::MascotPlayer,
 ) {
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        if snap.settings.show_mascot {
+            ui.add_space(26.0);
+        }
         ui.horizontal(|ui| {
+            if snap.settings.show_mascot {
+                ui.add_space(60.0);
+            }
             ui.label(
                 RichText::new("Remontyash Relay")
                     .font(font_display(20.0))
@@ -95,6 +102,7 @@ pub fn render(
         });
 
         // Main 2-column Frosted Glass Card (`radius: 24px`, `padding: 20px`, `Stroke::NONE`)
+        let main_card_top_left = ui.cursor().min;
         frosted_card(ui, theme, 24.0, 20, |ui| {
             let gap = 16.0;
             let total_w = ui.available_width().max(320.0);
@@ -138,6 +146,9 @@ pub fn render(
                         let timer_str = format_duration(elapsed_secs);
 
                         ui.horizontal(|ui| {
+                            if snap.settings.show_mascot {
+                                ui.add_space(10.0);
+                            }
                             status_dot(ui, dot_col);
                             let label_w = (ui.available_width() - 100.0).max(80.0);
                             ui.allocate_ui_with_layout(
@@ -483,6 +494,10 @@ pub fn render(
             });
         });
 
+        if snap.settings.show_mascot {
+            mascot.paint_sitting_on_panel(ui.ctx(), ui.painter(), main_card_top_left);
+        }
+
         ui.add_space(20.0);
         ui.label(
             RichText::new("Телеметрия и инструменты")
@@ -531,26 +546,36 @@ pub fn render(
                     ui.horizontal(|ui| {
                         let (ar1, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
                         paint_icon(ui.painter(), ar1, IconKind::ArrowDown, theme.accent);
-                        let down_txt = format_rate(snap.download_bps);
-                        odometer_text(
-                            ui,
-                            Id::new("home-odo-down"),
-                            &down_txt,
-                            snap.download_bps,
-                            font_mono(13.0),
-                            theme.text_primary,
+                        let down_smooth =
+                            smooth_rate_bps(ui.ctx(), "home-smooth-down", snap.download_bps);
+                        let down_txt = format_rate(down_smooth);
+                        ui.allocate_ui_with_layout(
+                            vec2(76.0, 18.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.label(
+                                    RichText::new(down_txt)
+                                        .font(font_mono(13.0))
+                                        .color(theme.text_primary),
+                                );
+                            },
                         );
                         ui.label(RichText::new("•").font(font_mono(12.0)).color(theme.text_muted));
                         let (ar2, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
                         paint_icon(ui.painter(), ar2, IconKind::ArrowUp, theme.text_secondary);
-                        let up_txt = format_rate(snap.upload_bps);
-                        odometer_text(
-                            ui,
-                            Id::new("home-odo-up"),
-                            &up_txt,
-                            snap.upload_bps,
-                            font_mono(13.0),
-                            theme.text_secondary,
+                        let up_smooth =
+                            smooth_rate_bps(ui.ctx(), "home-smooth-up", snap.upload_bps);
+                        let up_txt = format_rate(up_smooth);
+                        ui.allocate_ui_with_layout(
+                            vec2(76.0, 18.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.label(
+                                    RichText::new(up_txt)
+                                        .font(font_mono(13.0))
+                                        .color(theme.text_secondary),
+                                );
+                            },
                         );
                     });
 
@@ -834,4 +859,19 @@ fn render_switch_tile(
         });
     });
     (toggled, gear_clicked)
+}
+
+fn smooth_rate_bps(ctx: &egui::Context, id_key: &str, target_bps: u64) -> u64 {
+    let dt = ctx.input(|i| i.unstable_dt).min(0.05) as f64;
+    let target = target_bps as f64;
+    let id = Id::new(id_key);
+    let mut cur = ctx.data(|d| d.get_temp::<f64>(id)).unwrap_or(target);
+    if (target - cur).abs() > 1.0 {
+        cur += (target - cur) * (1.0 - (-dt * 8.5).exp());
+        ctx.request_repaint();
+    } else {
+        cur = target;
+    }
+    ctx.data_mut(|d| d.insert_temp(id, cur));
+    cur.round().max(0.0) as u64
 }
