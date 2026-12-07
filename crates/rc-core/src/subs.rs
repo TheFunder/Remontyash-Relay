@@ -1,0 +1,1439 @@
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::path::Path;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use chrono::Local;
+use serde_json::Value;
+use url::Url;
+
+use crate::paths;
+use crate::{
+    ObfsParams, Protocol, RealityParams, ServerNode, StoredConfig, Subscription, TransportParams,
+};
+
+/// Loads `config.json`, running a safe one-time migration from legacy plaintext profiles
+/// if `%APPDATA%\RemontyashConnect\config.json` does not exist yet.
+/// Returns `(config, optional_migration_notice)`.
+pub fn load_or_migrate_config() -> (StoredConfig, Option<String>) {
+    let cfg_path = paths::config_path();
+    if cfg_path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&cfg_path) {
+            if let Ok(mut cfg) = serde_json::from_str::<StoredConfig>(&raw) {
+                let mut touched = false;
+                for node in &mut cfg.nodes {
+                    if node.country_code.is_none() {
+                        let detected = detect_country_code(&node.name);
+                        if detected.is_some() {
+                            node.country_code = detected;
+                            touched = true;
+                        }
+                    }
+                    let cleaned = crate::clean_node_display_name(
+                        &node.name,
+                        node.country_code.as_deref(),
+                    );
+                    if cleaned != node.name {
+                        node.name = cleaned;
+                        touched = true;
+                    }
+                }
+                if touched {
+                    let _ = save_config(&cfg);
+                }
+                return (cfg, None);
+            }
+        }
+    }
+
+    let mut cfg = StoredConfig::default();
+    let notice = try_migrate_legacy(&mut cfg);
+    let _ = save_config(&cfg);
+    (cfg, notice)
+}
+
+pub fn save_config(cfg: &StoredConfig) -> Result<(), String> {
+    let path = paths::config_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Не удалось создать папку настроек: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(cfg)
+        .map_err(|e| format!("Ошибка сериализации конфигурации: {e}"))?;
+    fs::write(&path, json).map_err(|e| format!("Не удалось сохранить config.json: {e}"))
+}
+
+fn try_migrate_legacy(cfg: &mut StoredConfig) -> Option<String> {
+    if cfg.migrated_legacy || !cfg.nodes.is_empty() || !cfg.subscriptions.is_empty() {
+        return None;
+    }
+
+    let mut migrated_nodes = Vec::new();
+    let mut migrated_subs = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_sub_urls = BTreeSet::new();
+
+    for path in paths::legacy_migration_sources() {
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        extract_legacy_file(&path, &content, &mut migrated_nodes, &mut migrated_subs, &mut seen_ids, &mut seen_sub_urls);
+    }
+
+    cfg.migrated_legacy = true;
+    if migrated_nodes.is_empty() && migrated_subs.is_empty() {
+        return None;
+    }
+
+    if let Some(first) = migrated_nodes.first() {
+        cfg.settings.selected_server_id = Some(first.id.clone());
+    }
+    let n_cnt = migrated_nodes.len();
+    let s_cnt = migrated_subs.len();
+    cfg.nodes = migrated_nodes;
+    cfg.subscriptions = migrated_subs;
+    Some(format!(
+        "Мигрировано из предыдущего профиля: серверов — {n_cnt}, подписок — {s_cnt}"
+    ))
+}
+
+fn extract_legacy_file(
+    _path: &Path,
+    content: &str,
+    nodes_out: &mut Vec<ServerNode>,
+    subs_out: &mut Vec<Subscription>,
+    seen_ids: &mut BTreeSet<String>,
+    seen_sub_urls: &mut BTreeSet<String>,
+) {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(arr) = val.get("outbounds").and_then(Value::as_array) {
+            for ob in arr {
+                if let Some(node) = parse_singbox_outbound(ob, "Миграция") {
+                    if seen_ids.insert(node.id.clone()) {
+                        nodes_out.push(node);
+                    }
+                }
+            }
+        }
+        if let Some(arr) = val.as_array() {
+            for item in arr {
+                if let Some(url) = item.get("url").and_then(Value::as_str) {
+                    if (url.starts_with("http://") || url.starts_with("https://"))
+                        && seen_sub_urls.insert(url.to_string())
+                    {
+                        let name = item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or("Импортированная подписка")
+                            .to_string();
+                        subs_out.push(Subscription {
+                            id: stable_id("sub", url),
+                            name,
+                            url: url.to_string(),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if l.starts_with("http://") || l.starts_with("https://") {
+            if seen_sub_urls.insert(l.to_string()) {
+                subs_out.push(Subscription {
+                    id: stable_id("sub", l),
+                    name: "Подписка (миграция)".to_string(),
+                    url: l.to_string(),
+                    ..Default::default()
+                });
+            }
+        } else if let Some(node) = parse_uri(l, "Миграция") {
+            if seen_ids.insert(node.id.clone()) {
+                nodes_out.push(node);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SubscriptionFetchResult {
+    pub nodes: Vec<ServerNode>,
+    pub title: Option<String>,
+    pub is_mikan_panel: bool,
+    pub mikan_conn: Option<String>,
+    pub update_interval_hours: Option<u32>,
+    pub used_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+    pub expire_ts: Option<i64>,
+    pub web_page_url: Option<String>,
+}
+
+/// Fetches a remote subscription URL (including Mikan panel headers,
+/// `subscription-userinfo`, `profile-title`, JSON/YAML/Base64/URI) or imports from disk.
+pub async fn fetch_subscription_nodes(
+    client: &reqwest::Client,
+    sub: &Subscription,
+) -> Result<SubscriptionFetchResult, String> {
+    let url = sub.url.trim();
+    if url.is_empty() {
+        return Err("URL подписки пуст".to_string());
+    }
+
+    let body = if url.starts_with("http://") || url.starts_with("https://") {
+        let resp = client
+            .get(url)
+            .header("User-Agent", "RemontyashRelay/2.0 (Citrus; mihomo)")
+            .header("X-Mikan-App", "kabosu/0.2.1-beta.1")
+            .header("X-Mikan-Features", "groups, conn")
+            .header("x-device-os", "windows")
+            .header("x-app-version", crate::APP_VERSION)
+            .send()
+            .await
+            .map_err(|e| classify_http_error(&e))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("Сервер подписки вернул код {}", status.as_u16()));
+        }
+
+        let headers = resp.headers();
+        let title = headers
+            .get("profile-title")
+            .and_then(|v| v.to_str().ok())
+            .and_then(decode_profile_title);
+        let is_mikan_panel = headers
+            .keys()
+            .any(|k| k.as_str().to_ascii_lowercase().starts_with("x-mikan-"));
+        let mikan_conn = headers
+            .get("x-mikan-conn")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let update_interval_hours = headers
+            .get("profile-update-interval")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        let web_page_url = headers
+            .get("profile-web-page-url")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let (used_bytes, total_bytes, expire_ts) = headers
+            .get("subscription-userinfo")
+            .and_then(|v| v.to_str().ok())
+            .map(parse_subscription_userinfo)
+            .unwrap_or((None, None, None));
+
+        let text = resp
+            .text()
+            .await
+            .map_err(|_| "Не удалось прочитать ответ сервера подписки".to_string())?;
+        let effective_group = title.as_deref().unwrap_or(&sub.name);
+        let parsed = parse_subscription_payload(&text, effective_group);
+        if parsed.is_empty() {
+            return Err("Подписка загружена, но валидные узлы не найдены".to_string());
+        }
+        return Ok(SubscriptionFetchResult {
+            nodes: parsed,
+            title,
+            is_mikan_panel,
+            mikan_conn,
+            update_interval_hours,
+            used_bytes,
+            total_bytes,
+            expire_ts,
+            web_page_url,
+        });
+    } else {
+        fs::read_to_string(url).map_err(|_| "Локальный файл подписки не найден".to_string())?
+    };
+
+    let parsed = parse_subscription_payload(&body, &sub.name);
+    if parsed.is_empty() {
+        return Err("Подписка загружена, но валидные узлы не найдены".to_string());
+    }
+    Ok(SubscriptionFetchResult {
+        nodes: parsed,
+        ..Default::default()
+    })
+}
+
+fn parse_subscription_userinfo(raw: &str) -> (Option<u64>, Option<u64>, Option<i64>) {
+    let mut upload: Option<u64> = None;
+    let mut download: Option<u64> = None;
+    let mut total: Option<u64> = None;
+    let mut expire: Option<i64> = None;
+    for part in raw.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            match key.as_str() {
+                "upload" => upload = val.parse::<u64>().ok(),
+                "download" => download = val.parse::<u64>().ok(),
+                "total" => total = val.parse::<u64>().ok().filter(|&n| n > 0),
+                "expire" => expire = val.parse::<i64>().ok().filter(|&n| n > 0),
+                _ => {}
+            }
+        }
+    }
+    let used = match (upload, download) {
+        (Some(u), Some(d)) => Some(u.saturating_add(d)),
+        (Some(u), None) => Some(u),
+        (None, Some(d)) => Some(d),
+        (None, None) => None,
+    };
+    (used, total, expire)
+}
+
+fn decode_profile_title(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(b64) = trimmed.strip_prefix("base64:") {
+        let bytes = decode_b64_any(b64.trim())?;
+        let s = String::from_utf8(bytes).ok()?;
+        let s = s.trim();
+        if !s.is_empty() {
+            return Some(s.to_string());
+        }
+    } else if !trimmed.is_empty() {
+        let dec = percent_decode_str(trimmed);
+        let clean = dec.trim();
+        if !clean.is_empty() {
+            return Some(clean.to_string());
+        }
+    }
+    None
+}
+
+fn classify_http_error(err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        format!("Таймаут подключения к серверу подписки: {err}")
+    } else if err.is_connect() {
+        format!("Не удалось установить соединение с сервером подписки: {err}")
+    } else {
+        format!("Ошибка загрузки подписки: {err}")
+    }
+}
+
+/// Parses raw URI text, Base64 blobs, JSON arrays (`mikan-external-subs`),
+/// sing-box `outbounds`, or Clash/Citrus YAML proxy lists.
+pub fn parse_subscription_payload(payload: &str, group: &str) -> Vec<ServerNode> {
+    let mut trimmed = payload.trim().trim_start_matches('\u{feff}').to_string();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    // Decode single/wrapped base64 payload if it does not already contain clear URIs or JSON/YAML.
+    if !trimmed.contains("://") && !trimmed.starts_with('{') && !trimmed.starts_with('[') && !trimmed.contains("proxies:") {
+        if let Some(decoded) = decode_b64_any(&trimmed).and_then(|b| String::from_utf8(b).ok()) {
+            if decoded.contains("://")
+                || decoded.trim_start().starts_with('{')
+                || decoded.trim_start().starts_with('[')
+                || decoded.contains("proxies:")
+            {
+                trimmed = decoded;
+            }
+        }
+    }
+
+    let mut nodes = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed.trim()) {
+        extract_json_nodes(&val, group, &mut nodes, &mut seen);
+    }
+
+    if nodes.is_empty() && trimmed.contains("proxies:") {
+        extract_yaml_like_proxies(&trimmed, group, &mut nodes, &mut seen);
+    }
+
+    for line in trimmed.lines() {
+        let clean = line.trim().trim_start_matches('-').trim();
+        if clean.is_empty() {
+            continue;
+        }
+        if let Some(node) = parse_uri(clean, group) {
+            if seen.insert(node.id.clone()) {
+                nodes.push(node);
+            }
+        }
+    }
+
+    nodes
+}
+
+fn extract_json_nodes(
+    val: &Value,
+    group: &str,
+    out: &mut Vec<ServerNode>,
+    seen: &mut BTreeSet<String>,
+) {
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            extract_json_nodes(item, group, out, seen);
+        }
+        return;
+    }
+    if let Some(s) = val.as_str() {
+        if let Some(node) = parse_uri(s.trim(), group) {
+            if seen.insert(node.id.clone()) {
+                out.push(node);
+            }
+        }
+        return;
+    }
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+
+    if let Some(uri) = obj.get("uri").or_else(|| obj.get("link")).and_then(Value::as_str) {
+        if let Some(node) = parse_uri(uri.trim(), group) {
+            if seen.insert(node.id.clone()) {
+                out.push(node);
+            }
+        }
+    }
+    for key in ["proxies", "outbounds", "nodes", "servers", "external_subs", "links"] {
+        if let Some(sub) = obj.get(key) {
+            extract_json_nodes(sub, group, out, seen);
+        }
+    }
+    if obj.get("server").is_some() && obj.get("type").is_some() {
+        if let Some(node) = parse_singbox_outbound(val, group) {
+            if seen.insert(node.id.clone()) {
+                out.push(node);
+            }
+        }
+    }
+}
+
+fn extract_yaml_like_proxies(
+    text: &str,
+    group: &str,
+    out: &mut Vec<ServerNode>,
+    seen: &mut BTreeSet<String>,
+) {
+    let mut in_proxies = false;
+    let mut current: serde_json::Map<String, Value> = serde_json::Map::new();
+    let mut sub_key: Option<(usize, String)> = None;
+    let mut sub_map: serde_json::Map<String, Value> = serde_json::Map::new();
+    let mut sub_list: Vec<Value> = Vec::new();
+
+    let flush_sub = |cur: &mut serde_json::Map<String, Value>,
+                     sk: &mut Option<(usize, String)>,
+                     sm: &mut serde_json::Map<String, Value>,
+                     sl: &mut Vec<Value>| {
+        if let Some((_, k)) = sk.take() {
+            if !sl.is_empty() {
+                cur.insert(k, Value::Array(std::mem::take(sl)));
+            } else if !sm.is_empty() {
+                cur.insert(k, Value::Object(std::mem::take(sm)));
+            }
+        }
+    };
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed == "proxies:" {
+            in_proxies = true;
+            continue;
+        }
+        if !in_proxies {
+            continue;
+        }
+        let indent = raw_line.chars().take_while(|c| *c == ' ').count();
+        if indent == 0 && !trimmed.starts_with('-') && trimmed.ends_with(':') {
+            break;
+        }
+
+        if let Some(after_dash) = trimmed.strip_prefix('-') {
+            let body = after_dash.trim();
+            if let Some((parent_indent, _)) = &sub_key {
+                if indent > *parent_indent && !body.starts_with('{') && !body.contains(':') {
+                    if !body.is_empty() {
+                        sub_list.push(parse_yaml_scalar(body));
+                    }
+                    continue;
+                }
+            }
+            flush_sub(&mut current, &mut sub_key, &mut sub_map, &mut sub_list);
+            flush_yaml_item(&mut current, group, out, seen);
+            if body.starts_with('{') && body.ends_with('}') {
+                if let Ok(val) = serde_json::from_str::<Value>(body) {
+                    if let Some(node) = parse_singbox_outbound(&val, group) {
+                        if seen.insert(node.id.clone()) {
+                            out.push(node);
+                        }
+                    }
+                }
+            } else if let Some((k, v)) = body.split_once(':') {
+                let val_str = v.trim();
+                if !val_str.is_empty() {
+                    current.insert(k.trim().to_string(), parse_yaml_scalar(val_str));
+                }
+            }
+        } else if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim().to_string();
+            let val_str = v.trim();
+            if let Some((parent_indent, _)) = &sub_key {
+                if indent > *parent_indent {
+                    if !val_str.is_empty() {
+                        sub_map.insert(key, parse_yaml_scalar(val_str));
+                    }
+                    continue;
+                } else {
+                    flush_sub(&mut current, &mut sub_key, &mut sub_map, &mut sub_list);
+                }
+            }
+            if val_str.is_empty() {
+                sub_key = Some((indent, key));
+            } else {
+                current.insert(key, parse_yaml_scalar(val_str));
+            }
+        }
+    }
+    flush_sub(&mut current, &mut sub_key, &mut sub_map, &mut sub_list);
+    flush_yaml_item(&mut current, group, out, seen);
+}
+
+fn flush_yaml_item(
+    item: &mut serde_json::Map<String, Value>,
+    group: &str,
+    out: &mut Vec<ServerNode>,
+    seen: &mut BTreeSet<String>,
+) {
+    if item.is_empty() {
+        return;
+    }
+    let obj = Value::Object(std::mem::take(item));
+    if let Some(node) = parse_singbox_outbound(&obj, group) {
+        if seen.insert(node.id.clone()) {
+            out.push(node);
+        }
+    }
+}
+
+fn parse_yaml_scalar(raw: &str) -> Value {
+    let clean = raw.trim();
+    if clean.starts_with('[') && clean.ends_with(']') && clean.len() >= 2 {
+        let inner = &clean[1..clean.len() - 1];
+        let items: Vec<Value> = inner
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(parse_yaml_scalar)
+            .collect();
+        return Value::Array(items);
+    }
+    let v = clean.trim_matches('"').trim_matches('\'').trim();
+    if v.eq_ignore_ascii_case("true") {
+        Value::Bool(true)
+    } else if v.eq_ignore_ascii_case("false") {
+        Value::Bool(false)
+    } else if let Ok(n) = v.parse::<u64>() {
+        Value::Number(n.into())
+    } else {
+        Value::String(v.to_string())
+    }
+}
+
+fn parse_singbox_outbound(val: &Value, group: &str) -> Option<ServerNode> {
+    let ty = val.get("type")?.as_str()?.to_ascii_lowercase();
+    let server = val.get("server")?.as_str()?.trim().to_string();
+    let port = val
+        .get("server_port")
+        .or_else(|| val.get("port"))
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())?;
+    let raw_name = val
+        .get("tag")
+        .or_else(|| val.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or(&server);
+    let country = detect_country_code(raw_name);
+    let name = crate::clean_node_display_name(raw_name, country.as_deref());
+    let raw_proxy_config = Some(val.clone());
+
+    match ty.as_str() {
+        "vless" => {
+            let uuid = val.get("uuid")?.as_str()?.trim().to_string();
+            let flow = val.get("flow").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+            let tls_obj = val.get("tls");
+            let tls = tls_obj
+                .and_then(|t| t.get("enabled").and_then(Value::as_bool))
+                .or_else(|| val.get("tls").and_then(Value::as_bool))
+                .unwrap_or(true);
+            let sni = tls_obj
+                .and_then(|t| t.get("server_name").and_then(Value::as_str))
+                .or_else(|| val.get("servername").and_then(Value::as_str))
+                .map(str::to_string);
+            let reality = tls_obj
+                .and_then(|t| t.get("reality"))
+                .filter(|r| r.get("enabled").and_then(Value::as_bool).unwrap_or(true))
+                .or_else(|| val.get("reality-opts"))
+                .and_then(|r| {
+                    let pk = r.get("public_key").or_else(|| r.get("public-key")).and_then(Value::as_str)?;
+                    let sid = r.get("short_id").or_else(|| r.get("short-id")).and_then(Value::as_str).unwrap_or("");
+                    Some(RealityParams {
+                        public_key: pk.to_string(),
+                        short_id: sid.to_string(),
+                        spider_x: None,
+                    })
+                });
+            let network = val
+                .get("transport")
+                .and_then(|t| t.get("type").and_then(Value::as_str))
+                .or_else(|| val.get("network").and_then(Value::as_str))
+                .unwrap_or("tcp")
+                .to_ascii_lowercase();
+            let ws_opts = val.get("ws-opts");
+            let xhttp_opts = val.get("xhttp-opts");
+            let grpc_opts = val.get("grpc-opts");
+            let tr_obj = val.get("transport");
+            let tr_path = xhttp_opts
+                .or(ws_opts)
+                .or(tr_obj)
+                .and_then(|o| o.get("path").and_then(Value::as_str))
+                .map(str::to_string);
+            let tr_host = xhttp_opts
+                .and_then(|o| o.get("host").and_then(Value::as_str))
+                .or_else(|| {
+                    ws_opts
+                        .and_then(|o| o.get("headers"))
+                        .and_then(|h| h.get("Host").and_then(Value::as_str))
+                })
+                .map(str::to_string);
+            let tr_mode = xhttp_opts
+                .and_then(|o| o.get("mode").and_then(Value::as_str))
+                .map(str::to_string);
+            let tr_svc = grpc_opts
+                .and_then(|o| o.get("grpc-service-name").and_then(Value::as_str))
+                .or_else(|| tr_obj.and_then(|o| o.get("service_name").and_then(Value::as_str)))
+                .map(str::to_string);
+            let id = stable_id("vless", &format!("{server}:{port}:{uuid}:{name}"));
+            Some(ServerNode {
+                id,
+                name,
+                group: group.to_string(),
+                country_code: country,
+                protocol: Protocol::Vless,
+                server,
+                port,
+                mport: None,
+                credential: uuid,
+                flow,
+                tls,
+                sni,
+                alpn: Vec::new(),
+                fingerprint: Some("chrome".to_string()),
+                skip_cert_verify: false,
+                pin_sha256: None,
+                reality,
+                obfs: None,
+                up_mbps: None,
+                down_mbps: None,
+                transport: TransportParams {
+                    network,
+                    path: tr_path,
+                    host: tr_host,
+                    mode: tr_mode,
+                    service_name: tr_svc,
+                },
+                cipher: None,
+                raw_proxy_config: raw_proxy_config.clone(),
+                delay_ms: None,
+                raw_uri: None,
+            })
+        }
+        "hysteria2" => {
+            let password = val.get("password").and_then(Value::as_str).unwrap_or("").to_string();
+            let obfs = val.get("obfs").and_then(|o| {
+                if let Some(kind) = o.as_str() {
+                    let pw = val.get("obfs-password").and_then(Value::as_str).unwrap_or("");
+                    Some(ObfsParams {
+                        kind: kind.to_string(),
+                        password: pw.to_string(),
+                        min_packet_size: val.get("obfs-min-packet-size").and_then(Value::as_u64).and_then(|v| u16::try_from(v).ok()),
+                        max_packet_size: val.get("obfs-max-packet-size").and_then(Value::as_u64).and_then(|v| u16::try_from(v).ok()),
+                    })
+                } else {
+                    let kind = o.get("type").and_then(Value::as_str)?;
+                    let pw = o.get("password").and_then(Value::as_str).unwrap_or("");
+                    Some(ObfsParams {
+                        kind: kind.to_string(),
+                        password: pw.to_string(),
+                        min_packet_size: None,
+                        max_packet_size: None,
+                    })
+                }
+            });
+            let sni = val
+                .get("tls")
+                .and_then(|t| t.get("server_name").and_then(Value::as_str))
+                .or_else(|| val.get("sni").and_then(Value::as_str))
+                .map(str::to_string);
+            let id = stable_id("hy2", &format!("{server}:{port}:{password}:{name}"));
+            Some(ServerNode {
+                id,
+                name,
+                group: group.to_string(),
+                country_code: country,
+                protocol: Protocol::Hysteria2,
+                server,
+                port,
+                mport: None,
+                credential: password,
+                flow: None,
+                tls: true,
+                sni,
+                alpn: vec!["h3".to_string()],
+                fingerprint: None,
+                skip_cert_verify: val.get("skip-cert-verify").and_then(Value::as_bool).unwrap_or(false),
+                pin_sha256: val.get("fingerprint").and_then(Value::as_str).map(str::to_string),
+                reality: None,
+                obfs,
+                up_mbps: val.get("up_mbps").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()),
+                down_mbps: val.get("down_mbps").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()),
+                transport: TransportParams::default(),
+                cipher: None,
+                raw_proxy_config: raw_proxy_config.clone(),
+                delay_ms: None,
+                raw_uri: None,
+            })
+        }
+        "trojan" => {
+            let password = val.get("password").and_then(Value::as_str)?.to_string();
+            let sni = val
+                .get("sni")
+                .and_then(Value::as_str)
+                .or_else(|| val.get("tls").and_then(|t| t.get("server_name").and_then(Value::as_str)))
+                .map(str::to_string);
+            let id = stable_id("trojan", &format!("{server}:{port}:{password}:{name}"));
+            Some(ServerNode {
+                id,
+                name,
+                group: group.to_string(),
+                country_code: country,
+                protocol: Protocol::Trojan,
+                server,
+                port,
+                mport: None,
+                credential: password,
+                flow: None,
+                tls: true,
+                sni,
+                alpn: Vec::new(),
+                fingerprint: None,
+                skip_cert_verify: false,
+                pin_sha256: None,
+                reality: None,
+                obfs: None,
+                up_mbps: None,
+                down_mbps: None,
+                transport: TransportParams {
+                    network: "tcp".to_string(),
+                    ..Default::default()
+                },
+                cipher: None,
+                raw_proxy_config: raw_proxy_config.clone(),
+                delay_ms: None,
+                raw_uri: None,
+            })
+        }
+        "ss" | "shadowsocks" => {
+            let method = val
+                .get("cipher")
+                .or_else(|| val.get("method"))
+                .and_then(Value::as_str)?
+                .trim()
+                .to_string();
+            let password = val.get("password").and_then(Value::as_str)?.to_string();
+            let id = stable_id("ss", &format!("{server}:{port}:{method}:{name}"));
+            Some(ServerNode {
+                id,
+                name,
+                group: group.to_string(),
+                country_code: country,
+                protocol: Protocol::Shadowsocks,
+                server,
+                port,
+                mport: None,
+                credential: password,
+                flow: None,
+                tls: false,
+                sni: None,
+                alpn: Vec::new(),
+                fingerprint: None,
+                skip_cert_verify: false,
+                pin_sha256: None,
+                reality: None,
+                obfs: None,
+                up_mbps: None,
+                down_mbps: None,
+                transport: TransportParams {
+                    network: "tcp".to_string(),
+                    ..Default::default()
+                },
+                cipher: Some(method),
+                raw_proxy_config,
+                delay_ms: None,
+                raw_uri: None,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Parses a single `vless://`, `hysteria2://`, `hy2://`, `trojan://`, or `ss://` URI.
+pub fn parse_uri(raw: &str, group: &str) -> Option<ServerNode> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("vless://") {
+        parse_vless_uri(trimmed, group)
+    } else if lower.starts_with("hysteria2://") || lower.starts_with("hy2://") {
+        parse_hy2_uri(trimmed, group)
+    } else if lower.starts_with("trojan://") {
+        parse_trojan_uri(trimmed, group)
+    } else if lower.starts_with("ss://") {
+        parse_ss_uri(trimmed, group)
+    } else {
+        None
+    }
+}
+
+fn parse_vless_uri(raw: &str, group: &str) -> Option<ServerNode> {
+    let url = Url::parse(raw).ok()?;
+    let server = url.host_str()?.trim_matches(['[', ']']).to_string();
+    let port = url.port().unwrap_or(443);
+    let uuid = url.username().trim().to_string();
+    if uuid.is_empty() {
+        return None;
+    }
+
+    let q = query_map(&url);
+    let raw_name = decode_fragment(&url).unwrap_or_else(|| format!("{server}:{port}"));
+    let country_code = detect_country_code(&raw_name);
+    let name = crate::clean_node_display_name(&raw_name, country_code.as_deref());
+    let security = q.get("security").map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "none".into());
+    let tls = security == "tls" || security == "reality";
+    let sni = q.get("sni").filter(|s| !s.is_empty()).cloned();
+    let fp = q.get("fp").filter(|s| !s.is_empty()).cloned();
+    let flow = q.get("flow").filter(|s| !s.is_empty()).cloned();
+    let alpn = q
+        .get("alpn")
+        .map(|a| a.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+        .unwrap_or_default();
+    let skip_cert_verify = q.get("allowinsecure").or_else(|| q.get("insecure")).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+    let reality = if security == "reality" {
+        q.get("pbk").filter(|s| !s.is_empty()).map(|pbk| RealityParams {
+            public_key: pbk.clone(),
+            short_id: q.get("sid").cloned().unwrap_or_default(),
+            spider_x: q.get("spx").filter(|s| !s.is_empty()).cloned(),
+        })
+    } else {
+        None
+    };
+
+    let network = q
+        .get("type")
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "tcp".to_string());
+    let transport = TransportParams {
+        network,
+        path: q.get("path").filter(|s| !s.is_empty()).cloned(),
+        host: q.get("host").filter(|s| !s.is_empty()).cloned(),
+        mode: q.get("mode").filter(|s| !s.is_empty()).cloned(),
+        service_name: q.get("servicename").filter(|s| !s.is_empty()).cloned(),
+    };
+
+    let id = stable_id("vless", &format!("{server}:{port}:{uuid}:{}:{name}", transport.network));
+
+    Some(ServerNode {
+        id,
+        name,
+        group: group.to_string(),
+        country_code,
+        protocol: Protocol::Vless,
+        server,
+        port,
+        mport: None,
+        credential: uuid,
+        flow,
+        tls,
+        sni,
+        alpn,
+        fingerprint: fp.or_else(|| Some("chrome".to_string())),
+        skip_cert_verify,
+        pin_sha256: None,
+        reality,
+        obfs: None,
+        up_mbps: None,
+        down_mbps: None,
+        transport,
+        cipher: None,
+        raw_proxy_config: None,
+        delay_ms: None,
+        raw_uri: Some(raw.to_string()),
+    })
+}
+
+fn parse_hy2_uri(raw: &str, group: &str) -> Option<ServerNode> {
+    // Normalize `hy2://` -> `hysteria2://` for standard `url::Url` parsing.
+    let normalized = if raw.len() >= 6 && raw[..6].eq_ignore_ascii_case("hy2://") {
+        format!("hysteria2://{}", &raw[6..])
+    } else {
+        raw.to_string()
+    };
+    let url = Url::parse(&normalized).ok()?;
+    let server = url.host_str()?.trim_matches(['[', ']']).to_string();
+    let port = url.port().unwrap_or(443);
+
+    let user = percent_decode_str(url.username());
+    let credential = match url.password() {
+        Some(pw) => format!("{user}:{}", percent_decode_str(pw)),
+        None => user,
+    };
+
+    let q = query_map(&url);
+    let raw_name = decode_fragment(&url).unwrap_or_else(|| format!("{server}:{port}"));
+    let country_code = detect_country_code(&raw_name);
+    let name = crate::clean_node_display_name(&raw_name, country_code.as_deref());
+    let sni = q.get("sni").filter(|s| !s.is_empty()).cloned();
+    let mport = q.get("mport").filter(|s| !s.is_empty()).cloned();
+    let alpn = q
+        .get("alpn")
+        .map(|a| a.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+        .unwrap_or_else(|| vec!["h3".to_string()]);
+    let skip_cert_verify = q.get("insecure").or_else(|| q.get("allowinsecure")).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let pin_sha256 = q.get("pinsha256").filter(|s| !s.is_empty()).cloned();
+
+    let obfs = q.get("obfs").filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none")).map(|kind| ObfsParams {
+        kind: kind.to_ascii_lowercase(),
+        password: q.get("obfs-password").cloned().unwrap_or_default(),
+        min_packet_size: q.get("obfs-min-packet-size").and_then(|v| v.parse().ok()),
+        max_packet_size: q.get("obfs-max-packet-size").and_then(|v| v.parse().ok()),
+    });
+
+    let up_mbps = q
+        .get("upmbps")
+        .or_else(|| q.get("up"))
+        .and_then(|s| parse_bandwidth_mbps(s));
+    let down_mbps = q
+        .get("downmbps")
+        .or_else(|| q.get("down"))
+        .and_then(|s| parse_bandwidth_mbps(s));
+
+    let obfs_tag = obfs.as_ref().map(|o| o.kind.as_str()).unwrap_or("plain");
+    let id = stable_id("hy2", &format!("{server}:{port}:{obfs_tag}:{name}"));
+
+    Some(ServerNode {
+        id,
+        name,
+        group: group.to_string(),
+        country_code,
+        protocol: Protocol::Hysteria2,
+        server,
+        port,
+        mport,
+        credential,
+        flow: None,
+        tls: true,
+        sni,
+        alpn,
+        fingerprint: None,
+        skip_cert_verify,
+        pin_sha256,
+        reality: None,
+        obfs,
+        up_mbps,
+        down_mbps,
+        transport: TransportParams {
+            network: "udp".to_string(),
+            ..Default::default()
+        },
+        cipher: None,
+        raw_proxy_config: None,
+        delay_ms: None,
+        raw_uri: Some(raw.to_string()),
+    })
+}
+
+fn parse_trojan_uri(raw: &str, group: &str) -> Option<ServerNode> {
+    let url = Url::parse(raw).ok()?;
+    let server = url.host_str()?.trim_matches(['[', ']']).to_string();
+    let port = url.port().unwrap_or(443);
+    let password = percent_decode_str(url.username());
+    if password.is_empty() {
+        return None;
+    }
+
+    let q = query_map(&url);
+    let raw_name = decode_fragment(&url).unwrap_or_else(|| format!("{server}:{port}"));
+    let country_code = detect_country_code(&raw_name);
+    let name = crate::clean_node_display_name(&raw_name, country_code.as_deref());
+    let sni = q.get("sni").filter(|s| !s.is_empty()).cloned();
+    let fp = q.get("fp").filter(|s| !s.is_empty()).cloned();
+    let skip_cert_verify = q.get("allowinsecure").or_else(|| q.get("insecure")).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let alpn = q
+        .get("alpn")
+        .map(|a| a.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+        .unwrap_or_default();
+    let network = q
+        .get("type")
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "tcp".to_string());
+    let transport = TransportParams {
+        network,
+        path: q.get("path").filter(|s| !s.is_empty()).cloned(),
+        host: q.get("host").filter(|s| !s.is_empty()).cloned(),
+        mode: None,
+        service_name: q.get("servicename").filter(|s| !s.is_empty()).cloned(),
+    };
+
+    let id = stable_id("trojan", &format!("{server}:{port}:{password}:{name}"));
+
+    Some(ServerNode {
+        id,
+        name,
+        group: group.to_string(),
+        country_code,
+        protocol: Protocol::Trojan,
+        server,
+        port,
+        mport: None,
+        credential: password,
+        flow: None,
+        tls: true,
+        sni,
+        alpn,
+        fingerprint: fp,
+        skip_cert_verify,
+        pin_sha256: None,
+        reality: None,
+        obfs: None,
+        up_mbps: None,
+        down_mbps: None,
+        transport,
+        cipher: None,
+        raw_proxy_config: None,
+        delay_ms: None,
+        raw_uri: Some(raw.to_string()),
+    })
+}
+
+fn parse_ss_uri(raw: &str, group: &str) -> Option<ServerNode> {
+    let rest = if raw.len() >= 5 && raw[..5].eq_ignore_ascii_case("ss://") {
+        &raw[5..]
+    } else {
+        return None;
+    };
+    let (before_frag, frag_opt) = match rest.split_once('#') {
+        Some((a, b)) => (a, Some(b)),
+        None => (rest, None),
+    };
+    let (body, _query) = match before_frag.split_once('?') {
+        Some((a, b)) => (a, Some(b)),
+        None => (before_frag, None),
+    };
+    let body = body.trim().trim_end_matches('/');
+
+    let (method, password, server, port) = if let Some((userinfo, hostport)) = body.rsplit_once('@')
+    {
+        let (server, port) = parse_host_port(hostport)?;
+        let user_decoded = if userinfo.contains(':') {
+            percent_decode_str(userinfo)
+        } else {
+            let bytes = decode_b64_any(userinfo)?;
+            String::from_utf8(bytes).ok()?
+        };
+        let (m, pw) = user_decoded.split_once(':')?;
+        (m.trim().to_string(), pw.to_string(), server, port)
+    } else {
+        let bytes = decode_b64_any(body)?;
+        let decoded = String::from_utf8(bytes).ok()?;
+        let (userinfo, hostport) = decoded.rsplit_once('@')?;
+        let (server, port) = parse_host_port(hostport)?;
+        let (m, pw) = userinfo.split_once(':')?;
+        (m.trim().to_string(), pw.to_string(), server, port)
+    };
+
+    if method.is_empty() || server.is_empty() {
+        return None;
+    }
+
+    let raw_name = frag_opt
+        .map(percent_decode_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{server}:{port}"));
+    let country_code = detect_country_code(&raw_name);
+    let name = crate::clean_node_display_name(&raw_name, country_code.as_deref());
+    let id = stable_id("ss", &format!("{server}:{port}:{method}:{name}"));
+
+    Some(ServerNode {
+        id,
+        name,
+        group: group.to_string(),
+        country_code,
+        protocol: Protocol::Shadowsocks,
+        server,
+        port,
+        mport: None,
+        credential: password,
+        flow: None,
+        tls: false,
+        sni: None,
+        alpn: Vec::new(),
+        fingerprint: None,
+        skip_cert_verify: false,
+        pin_sha256: None,
+        reality: None,
+        obfs: None,
+        up_mbps: None,
+        down_mbps: None,
+        transport: TransportParams {
+            network: "tcp".to_string(),
+            ..Default::default()
+        },
+        cipher: Some(method),
+        raw_proxy_config: None,
+        delay_ms: None,
+        raw_uri: Some(raw.to_string()),
+    })
+}
+
+fn parse_host_port(hostport: &str) -> Option<(String, u16)> {
+    let clean = hostport.trim();
+    if let Some(after_open) = clean.strip_prefix('[') {
+        let (host, rest) = after_open.split_once(']')?;
+        let port_str = rest.strip_prefix(':')?;
+        let port = port_str.parse::<u16>().ok()?;
+        Some((host.to_string(), port))
+    } else {
+        let (host, port_str) = clean.rsplit_once(':')?;
+        let port = port_str.parse::<u16>().ok()?;
+        Some((host.to_string(), port))
+    }
+}
+
+fn parse_bandwidth_mbps(raw: &str) -> Option<u32> {
+    let digits: String = raw.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().ok().filter(|&v| v > 0)
+}
+
+fn query_map(url: &Url) -> HashMap<String, String> {
+    url.query_pairs()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
+        .collect()
+}
+
+fn decode_fragment(url: &Url) -> Option<String> {
+    let frag = url.fragment()?;
+    let decoded = percent_decode_str(frag);
+    let t = decoded.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+fn percent_decode_str(input: &str) -> String {
+    url::form_urlencoded::parse(format!("k={}", input.replace('+', "%2B")).as_bytes())
+        .next()
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_else(|| input.to_string())
+}
+
+fn decode_b64_any(raw: &str) -> Option<Vec<u8>> {
+    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    STANDARD
+        .decode(&compact)
+        .or_else(|_| STANDARD_NO_PAD.decode(&compact))
+        .or_else(|_| URL_SAFE.decode(&compact))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(&compact))
+        .ok()
+}
+
+pub fn stable_id(prefix: &str, seed: &str) -> String {
+    // Deterministic FNV-1a 64-bit digest.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in seed.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{prefix}-{hash:016x}")
+}
+
+pub fn now_label() -> String {
+    Local::now().format("%d.%m.%Y %H:%M").to_string()
+}
+
+/// Detects an ISO-3166 alpha-2 country code from regional indicator emoji or node naming.
+pub fn detect_country_code(name: &str) -> Option<String> {
+    let mut chars = name.chars().peekable();
+    while let Some(c1) = chars.next() {
+        if ('\u{1F1E6}'..='\u{1F1FF}').contains(&c1) {
+            if let Some(&c2) = chars.peek() {
+                if ('\u{1F1E6}'..='\u{1F1FF}').contains(&c2) {
+                    let a = ((c1 as u32 - 0x1F1E6) as u8 + b'A') as char;
+                    let b = ((c2 as u32 - 0x1F1E6) as u8 + b'A') as char;
+                    return Some(format!("{a}{b}"));
+                }
+            }
+        }
+    }
+
+    let upper = name.to_ascii_uppercase();
+    const CODES: &[(&str, &[&str])] = &[
+        ("FI", &["FI-", "FINLAND", "HELSINKI", "ХЕЛЬСИНКИ", "ФИНЛЯНД"]),
+        ("DE", &["DE-", "GERMANY", "FRANKFURT", "BERLIN", "ГЕРМАН", "ФРАНКФУРТ"]),
+        ("NL", &["NL-", "NETHERLANDS", "AMSTERDAM", "НИДЕРЛАНД", "АМСТЕРДАМ"]),
+        ("US", &["US-", "USA", "UNITED STATES", "NEW YORK", "ASHBURN", "LOS ANGELES", "США"]),
+        ("GB", &["GB-", "UK-", "UNITED KINGDOM", "LONDON", "ВЕЛИКОБРИТ", "ЛОНДОН"]),
+        ("FR", &["FR-", "FRANCE", "PARIS", "ФРАНЦ", "ПАРИЖ"]),
+        ("SE", &["SE-", "SWEDEN", "STOCKHOLM", "ШВЕЦ", "СТОКГОЛЬМ"]),
+        ("RU", &["RU-", "RUSSIA", "MOSCOW", "SPB", "РОСС", "МОСКВ"]),
+        ("TR", &["TR-", "TURKEY", "ISTANBUL", "ТУРЦ", "СТАМБУЛ"]),
+        ("PL", &["PL-", "POLAND", "WARSAW", "ПОЛЬШ", "ВАРШАВ"]),
+        ("EE", &["EE-", "ESTONIA", "TALLINN", "ЭСТОН"]),
+        ("LV", &["LV-", "LATVIA", "RIGA", "ЛАТВ"]),
+        ("LT", &["LT-", "LITHUANIA", "VILNIUS", "ЛИТВ"]),
+        ("CH", &["CH-", "SWITZERLAND", "ZURICH", "ШВЕЙЦАР"]),
+        ("AT", &["AT-", "AUSTRIA", "VIENNA", "АВСТР"]),
+        ("CZ", &["CZ-", "CZECH", "PRAGUE", "ЧЕХ"]),
+        ("JP", &["JP-", "JAPAN", "TOKYO", "ЯПОН", "ТОКИО"]),
+        ("SG", &["SG-", "SINGAPORE", "СИНГАПУР"]),
+        ("CA", &["CA-", "CANADA", "TORONTO", "КАНАД"]),
+        ("KZ", &["KZ-", "KAZAKHSTAN", "ALMATY", "КАЗАХСТ"]),
+        ("UA", &["UA-", "UKRAINE", "KYIV", "УКРАИН"]),
+    ];
+
+    for (code, hints) in CODES {
+        if hints.iter().any(|h| upper.contains(h)) {
+            return Some((*code).to_string());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_vless_reality_and_xhttp() {
+        let uri = "vless://11111111-2222-3333-4444-555555555555@fi.example.com:443?encryption=none&security=reality&sni=cdn.example.net&fp=chrome&pbk=AbCdEf123456&sid=a1b2&type=xhttp&path=%2Fxhttp&host=cdn.example.net&mode=auto#%F0%9F%87%AB%F0%9F%87%AE%20FI-Helsinki%20XHTTP";
+        let node = parse_uri(uri, "Main").expect("valid vless");
+        assert_eq!(node.protocol, Protocol::Vless);
+        assert_eq!(node.server, "fi.example.com");
+        assert_eq!(node.port, 443);
+        assert_eq!(node.country_code.as_deref(), Some("FI"));
+        assert_eq!(node.transport.network, "xhttp");
+        assert_eq!(node.transport.path.as_deref(), Some("/xhttp"));
+        assert_eq!(node.transport.mode.as_deref(), Some("auto"));
+        let r = node.reality.expect("reality params");
+        assert_eq!(r.public_key, "AbCdEf123456");
+        assert_eq!(r.short_id, "a1b2");
+    }
+
+    #[test]
+    fn parses_hysteria2_gecko_and_salamander() {
+        let uri = "hy2://topsecret@95.217.10.20:8443/?obfs=gecko&obfs-password=geckopw&obfs-min-packet-size=120&obfs-max-packet-size=900&sni=edge.example.com&up=80&down=250&pinSHA256=DEADBEEF#DE-Frankfurt%20Gecko";
+        let node = parse_uri(uri, "Gecko").expect("valid hy2");
+        assert_eq!(node.protocol, Protocol::Hysteria2);
+        assert_eq!(node.port, 8443);
+        assert_eq!(node.country_code.as_deref(), Some("DE"));
+        assert_eq!(node.up_mbps, Some(80));
+        assert_eq!(node.down_mbps, Some(250));
+        assert_eq!(node.pin_sha256.as_deref(), Some("DEADBEEF"));
+        let obfs = node.obfs.expect("gecko obfs");
+        assert_eq!(obfs.kind, "gecko");
+        assert_eq!(obfs.password, "geckopw");
+        assert_eq!(obfs.min_packet_size, Some(120));
+        assert_eq!(obfs.max_packet_size, Some(900));
+    }
+
+    #[test]
+    fn parses_base64_subscription_and_trojan() {
+        let raw = "trojan://pw123@nl.example.org:443?sni=nl.example.org#NL-Amsterdam\nvless://11111111-2222-3333-4444-555555555555@us.example.org:443?security=tls&type=ws&path=/ws#US-NY\n";
+        let encoded = STANDARD.encode(raw);
+        let nodes = parse_subscription_payload(&encoded, "Sub1");
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].protocol, Protocol::Trojan);
+        assert_eq!(nodes[0].country_code.as_deref(), Some("NL"));
+        assert_eq!(nodes[1].transport.network, "ws");
+        assert_eq!(nodes[1].country_code.as_deref(), Some("US"));
+    }
+
+    #[test]
+    fn normalizes_legacy_node_prefix() {
+        let node = parse_uri(
+            "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls#Lumen-Node-ccdf515bf860fb12cadc",
+            "Legacy",
+        )
+        .unwrap();
+        assert_eq!(node.name, "relay-node-ccdf515bf860fb12cadc");
+        assert_eq!(
+            crate::normalize_node_name("lumen-node-abc123"),
+            "relay-node-abc123"
+        );
+    }
+
+    #[test]
+    fn parses_shadowsocks_sip002_and_legacy() {
+        let b64_userinfo = STANDARD_NO_PAD.encode("chacha20-ietf-poly1305:my-pw");
+        let sip002 = format!("ss://{b64_userinfo}@ss1.example.com:8388#FI-Shadowsocks");
+        let n1 = parse_uri(&sip002, "SS").expect("sip002 ss");
+        assert_eq!(n1.protocol, Protocol::Shadowsocks);
+        assert_eq!(n1.cipher.as_deref(), Some("chacha20-ietf-poly1305"));
+        assert_eq!(n1.credential, "my-pw");
+        assert_eq!(n1.server, "ss1.example.com");
+        assert_eq!(n1.port, 8388);
+        assert_eq!(n1.country_code.as_deref(), Some("FI"));
+
+        let legacy_blob = STANDARD_NO_PAD.encode("aes-256-gcm:secpw@9.8.7.6:9443");
+        let legacy = format!("ss://{legacy_blob}#DE-LegacySS");
+        let n2 = parse_uri(&legacy, "SS").expect("legacy ss");
+        assert_eq!(n2.protocol, Protocol::Shadowsocks);
+        assert_eq!(n2.cipher.as_deref(), Some("aes-256-gcm"));
+        assert_eq!(n2.credential, "secpw");
+        assert_eq!(n2.server, "9.8.7.6");
+        assert_eq!(n2.port, 9443);
+        assert_eq!(n2.country_code.as_deref(), Some("DE"));
+    }
+
+    #[test]
+    fn parses_multiline_clash_yaml_with_nested_reality_and_xhttp() {
+        let yaml = r#"
+proxies:
+  - name: "FI-YAML-Reality"
+    type: vless
+    server: fi-yaml.example.com
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+    servername: cdn.example.com
+    network: xhttp
+    reality-opts:
+      public-key: PubKey123
+      short-id: abcd
+    xhttp-opts:
+      path: /xh
+      mode: auto
+  - name: "NL-YAML-SS"
+    type: ss
+    server: nl-ss.example.com
+    port: 8388
+    cipher: aes-256-gcm
+    password: secret
+"#;
+        let nodes = parse_subscription_payload(yaml, "ClashSub");
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].protocol, Protocol::Vless);
+        assert_eq!(nodes[0].transport.network, "xhttp");
+        assert_eq!(nodes[0].transport.path.as_deref(), Some("/xh"));
+        assert_eq!(nodes[0].transport.mode.as_deref(), Some("auto"));
+        let r = nodes[0].reality.as_ref().expect("nested reality-opts");
+        assert_eq!(r.public_key, "PubKey123");
+        assert_eq!(r.short_id, "abcd");
+
+        assert_eq!(nodes[1].protocol, Protocol::Shadowsocks);
+        assert_eq!(nodes[1].cipher.as_deref(), Some("aes-256-gcm"));
+    }
+
+    #[tokio::test]
+    async fn fetches_http_subscription_base64_and_updates_title() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+
+        let body_raw = concat!(
+            "vless://11111111-2222-3333-4444-555555555555@1.1.1.1:443?security=tls#FI-Node1\n",
+            "hysteria2://pw@2.2.2.2:443/?obfs=gecko&obfs-password=gp#DE-Gecko\n",
+            "trojan://trpw@3.3.3.3:443?sni=tr.ex.com#NL-Trojan\n",
+            "ss://aes-256-gcm:sspw@4.4.4.4:8388#US-SS\n"
+        );
+        let b64_body = STANDARD.encode(body_raw);
+        let title_b64 = STANDARD.encode("MyRelaySub");
+
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 2048];
+            let n = sock.read(&mut req_buf).await.unwrap_or(0);
+            let req_str = String::from_utf8_lossy(&req_buf[..n]).to_ascii_lowercase();
+            assert!(req_str.contains("x-mikan-app: kabosu/0.2.1-beta.1"));
+            assert!(req_str.contains("x-mikan-features: groups, conn"));
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nprofile-title: base64:{title_b64}\r\nprofile-update-interval: 12\r\nsubscription-userinfo: upload=1024; download=2048; total=1048576; expire=1900000000\r\nx-mikan-conn: 1700000000000.0123456789abcdef\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                b64_body.len(),
+                b64_body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+
+        let sub = Subscription {
+            id: "sub-test".to_string(),
+            name: "Подписка".to_string(),
+            url: format!("http://{addr}/sub"),
+            ..Default::default()
+        };
+
+        let client = reqwest::Client::new();
+        let res = fetch_subscription_nodes(&client, &sub)
+            .await
+            .expect("subscription fetch");
+        server_task.await.unwrap();
+
+        assert_eq!(res.title.as_deref(), Some("MyRelaySub"));
+        assert!(res.is_mikan_panel);
+        assert_eq!(res.mikan_conn.as_deref(), Some("1700000000000.0123456789abcdef"));
+        assert_eq!(res.update_interval_hours, Some(12));
+        assert_eq!(res.used_bytes, Some(3072));
+        assert_eq!(res.total_bytes, Some(1048576));
+        assert_eq!(res.nodes.len(), 4);
+        assert_eq!(res.nodes[0].protocol, Protocol::Vless);
+        assert_eq!(res.nodes[1].protocol, Protocol::Hysteria2);
+        assert_eq!(res.nodes[2].protocol, Protocol::Trojan);
+        assert_eq!(res.nodes[3].protocol, Protocol::Shadowsocks);
+    }
+
+    #[test]
+    fn strips_unicode_flag_and_country_prefix_cleanly() {
+        let se = parse_uri(
+            "vless://11111111-2222-3333-4444-555555555555@se.example.com:443?security=tls#%F0%9F%87%B8%F0%9F%87%AA%20SE-Stockholm%20XHTTP%20Remontyash",
+            "Mikan",
+        )
+        .expect("se node");
+        assert_eq!(se.country_code.as_deref(), Some("SE"));
+        assert_eq!(se.name, "Stockholm XHTTP Remontyash");
+        assert!(!se.name.chars().any(|c| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)));
+
+        let fi = parse_uri(
+            "vless://11111111-2222-3333-4444-555555555555@fi.example.com:443?security=tls#%F0%9F%87%AB%F0%9F%87%AE%20FI-Helsinki%20XHTTP%20Remontyash",
+            "Mikan",
+        )
+        .expect("fi node");
+        assert_eq!(fi.country_code.as_deref(), Some("FI"));
+        assert_eq!(fi.name, "Helsinki XHTTP Remontyash");
+        assert!(!fi.name.chars().any(|c| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)));
+    }
+}

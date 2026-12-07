@@ -1,0 +1,511 @@
+//! Clean-room core backend for Remontyash Relay (`RemontyashConnect`).
+//! Author: TheFunder (MIT).
+
+pub mod config_builder;
+pub mod controller;
+pub mod paths;
+pub mod runner;
+pub mod subs;
+pub mod telemetry;
+pub mod win_sys;
+
+use serde::{Deserialize, Serialize};
+
+pub const APP_DISPLAY_NAME: &str = "Remontyash Relay";
+pub const APP_PACKAGE_NAME: &str = "RemontyashConnect";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const GITHUB_REPO: &str = "TheFunder/Remontyash-Relay";
+pub const MIXED_PROXY_PORT: u16 = 17890;
+pub const CLASH_API_ADDR: &str = "127.0.0.1:19090";
+pub const CLASH_API_SECRET: &str = "rc-local-api-v2";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ConnectionMode {
+    Local,
+    #[default]
+    SystemProxy,
+    VpnTun,
+}
+
+impl ConnectionMode {
+    pub const ALL: [ConnectionMode; 3] = [
+        ConnectionMode::Local,
+        ConnectionMode::SystemProxy,
+        ConnectionMode::VpnTun,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ConnectionMode::Local => "Local",
+            ConnectionMode::SystemProxy => "System proxy",
+            ConnectionMode::VpnTun => "VPN (TUN)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RoutingMode {
+    #[default]
+    AllExceptRu,
+    Global,
+    OnlyRu,
+}
+
+impl RoutingMode {
+    pub const ALL: [RoutingMode; 3] = [
+        RoutingMode::AllExceptRu,
+        RoutingMode::Global,
+        RoutingMode::OnlyRu,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RoutingMode::AllExceptRu => "Всё кроме РФ",
+            RoutingMode::Global => "Глобальный",
+            RoutingMode::OnlyRu => "Только РФ",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum BackdropPreset {
+    #[default]
+    SpotifyWrapped,
+    GraphiteCore,
+    KernelMatrix,
+    BiosMidnight,
+    ThermalThrottling,
+    CyberdeckCrt,
+    SiliconFrost,
+}
+
+impl BackdropPreset {
+    pub const ALL: [BackdropPreset; 7] = [
+        BackdropPreset::SpotifyWrapped,
+        BackdropPreset::GraphiteCore,
+        BackdropPreset::KernelMatrix,
+        BackdropPreset::BiosMidnight,
+        BackdropPreset::ThermalThrottling,
+        BackdropPreset::CyberdeckCrt,
+        BackdropPreset::SiliconFrost,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            BackdropPreset::SpotifyWrapped => "wrapped",
+            BackdropPreset::GraphiteCore => "graphite",
+            BackdropPreset::KernelMatrix => "matrix",
+            BackdropPreset::BiosMidnight => "bios",
+            BackdropPreset::ThermalThrottling => "thermal",
+            BackdropPreset::CyberdeckCrt => "cyberdeck",
+            BackdropPreset::SiliconFrost => "silicon",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BackdropPreset::SpotifyWrapped => "Spotify Wrapped",
+            BackdropPreset::GraphiteCore => "Graphite Core",
+            BackdropPreset::KernelMatrix => "Kernel Matrix",
+            BackdropPreset::BiosMidnight => "BIOS Midnight",
+            BackdropPreset::ThermalThrottling => "Thermal Throttling",
+            BackdropPreset::CyberdeckCrt => "Cyberdeck CRT",
+            BackdropPreset::SiliconFrost => "Silicon Frost",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ConnectionState {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected,
+    Error(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Protocol {
+    Vless,
+    Hysteria2,
+    Trojan,
+    Shadowsocks,
+}
+
+impl Protocol {
+    pub fn badge(self) -> &'static str {
+        match self {
+            Protocol::Vless => "VLESS",
+            Protocol::Hysteria2 => "HY2",
+            Protocol::Trojan => "TROJAN",
+            Protocol::Shadowsocks => "SS",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RealityParams {
+    pub public_key: String,
+    pub short_id: String,
+    pub spider_x: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObfsParams {
+    pub kind: String,
+    pub password: String,
+    pub min_packet_size: Option<u16>,
+    pub max_packet_size: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TransportParams {
+    pub network: String,
+    pub path: Option<String>,
+    pub host: Option<String>,
+    pub mode: Option<String>,
+    pub service_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerNode {
+    pub id: String,
+    pub name: String,
+    pub group: String,
+    pub country_code: Option<String>,
+    pub protocol: Protocol,
+    pub server: String,
+    pub port: u16,
+    pub mport: Option<String>,
+    pub credential: String,
+    pub flow: Option<String>,
+    pub tls: bool,
+    pub sni: Option<String>,
+    pub alpn: Vec<String>,
+    pub fingerprint: Option<String>,
+    pub skip_cert_verify: bool,
+    pub pin_sha256: Option<String>,
+    pub reality: Option<RealityParams>,
+    pub obfs: Option<ObfsParams>,
+    pub up_mbps: Option<u32>,
+    pub down_mbps: Option<u32>,
+    pub transport: TransportParams,
+    #[serde(default)]
+    pub cipher: Option<String>,
+    #[serde(default)]
+    pub raw_proxy_config: Option<serde_json::Value>,
+    pub delay_ms: Option<u32>,
+    pub raw_uri: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Subscription {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub updated_at: Option<String>,
+    pub node_count: usize,
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub is_mikan_panel: bool,
+    #[serde(default)]
+    pub mikan_conn: Option<String>,
+    #[serde(default)]
+    pub update_interval_hours: Option<u32>,
+    #[serde(default)]
+    pub used_bytes: Option<u64>,
+    #[serde(default)]
+    pub total_bytes: Option<u64>,
+    #[serde(default)]
+    pub expire_ts: Option<i64>,
+    #[serde(default)]
+    pub web_page_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub dark_mode: bool,
+    pub backdrop_preset: BackdropPreset,
+    pub backdrop_intensity: u8,
+    #[serde(default = "default_true")]
+    pub backdrop_animated: bool,
+    pub connection_mode: ConnectionMode,
+    pub routing_mode: RoutingMode,
+    pub selected_server_id: Option<String>,
+    pub zapret_enabled: bool,
+    pub selected_zapret_preset: String,
+    pub auto_connect_on_start: bool,
+    pub start_minimized: bool,
+    pub game_filter: bool,
+    #[serde(default)]
+    pub favorite_server_ids: Vec<String>,
+    #[serde(default)]
+    pub seen_announcement_id: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            dark_mode: true,
+            backdrop_preset: BackdropPreset::SpotifyWrapped,
+            backdrop_intensity: 85,
+            backdrop_animated: true,
+            connection_mode: ConnectionMode::SystemProxy,
+            routing_mode: RoutingMode::AllExceptRu,
+            selected_server_id: None,
+            zapret_enabled: false,
+            selected_zapret_preset: "general".to_string(),
+            auto_connect_on_start: false,
+            start_minimized: false,
+            game_filter: true,
+            favorite_server_ids: Vec::new(),
+            seen_announcement_id: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredConfig {
+    pub schema_version: u32,
+    pub settings: AppSettings,
+    pub subscriptions: Vec<Subscription>,
+    pub nodes: Vec<ServerNode>,
+    pub migrated_legacy: bool,
+}
+
+impl Default for StoredConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: 2,
+            settings: AppSettings::default(),
+            subscriptions: Vec::new(),
+            nodes: Vec::new(),
+            migrated_legacy: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZapretPreset {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub file_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppTrafficRow {
+    pub process_name: String,
+    pub active_connections: usize,
+    pub down_bytes: u64,
+    pub up_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct LogEntry {
+    pub timestamp: String,
+    pub source: String,
+    pub level: LogLevel,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateInfo {
+    pub tag: String,
+    pub current_version: String,
+    pub has_update: bool,
+    pub release_url: String,
+    pub asset_url: Option<String>,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateState {
+    #[default]
+    Idle,
+    Checking,
+    Ready(UpdateInfo),
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UiSnapshot {
+    pub connection: ConnectionState,
+    pub connected_since: Option<i64>,
+    pub connected_server: Option<ServerNode>,
+    pub is_admin: bool,
+    pub zapret_running: bool,
+    pub active_zapret_preset: Option<String>,
+    pub settings: AppSettings,
+    pub subscriptions: Vec<Subscription>,
+    pub nodes: Vec<ServerNode>,
+    pub zapret_presets: Vec<ZapretPreset>,
+    pub testing_delays: bool,
+    pub updating_subs: bool,
+    pub download_bps: u64,
+    pub upload_bps: u64,
+    pub session_down: u64,
+    pub session_up: u64,
+    pub app_traffic: Vec<AppTrafficRow>,
+    pub logs: Vec<LogEntry>,
+    pub update_state: UpdateState,
+    pub migration_notice: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum UiAction {
+    ConnectSelected,
+    QuickConnect,
+    Disconnect,
+    RestartCore,
+    SelectServer(String),
+    ToggleFavoriteServer(String),
+    DeleteServer(String),
+    ImportTextOrUri(String),
+    AddSubscription { name: String, url: String },
+    RefreshSubscription(String),
+    RefreshAllSubscriptions,
+    DeleteSubscription(String),
+    TestAllDelays,
+    SetConnectionMode(ConnectionMode),
+    SetRoutingMode(RoutingMode),
+    SetDarkMode(bool),
+    SetBackdropPreset(BackdropPreset),
+    SetBackdropIntensity(u8),
+    SetBackdropAnimated(bool),
+    SetAutoConnect(bool),
+    SetStartMinimized(bool),
+    SetGameFilter(bool),
+    ToggleZapret(bool),
+    SelectZapretPreset(String),
+    MarkAnnouncementRead(String),
+    ClearLogs,
+    ResetSystemProxy,
+    OpenDataDir,
+    CheckUpdates,
+    RelaunchElevated,
+    Shutdown,
+}
+
+/// Sanitizes legacy node name prefixes (`lumen-node-...` -> `relay-node-...`, case-insensitive).
+pub fn normalize_node_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    const LEGACY_PREFIX: &str = "lumen-node-";
+    if trimmed.len() >= LEGACY_PREFIX.len()
+        && trimmed[..LEGACY_PREFIX.len()].eq_ignore_ascii_case(LEGACY_PREFIX)
+    {
+        format!("relay-node-{}", &trimmed[LEGACY_PREFIX.len()..])
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Cleans a node name for display and storage:
+/// 1. Strips Unicode Regional Indicator Symbols (`\u{1F1E6}..=\u{1F1FF}`), Variation Selectors (`\u{FE0E}`, `\u{FE0F}`), and ZWJ.
+/// 2. Normalizes legacy `lumen-node-` prefixes.
+/// 3. Strips redundant leading ISO-2 country prefix (e.g. `SE-`, `FI-`, `[SE] `, `SE | `) when meaningful text follows.
+pub fn clean_node_display_name(raw: &str, country_code: Option<&str>) -> String {
+    let stripped_emoji: String = raw
+        .chars()
+        .filter(|&c| !('\u{1F1E6}'..='\u{1F1FF}').contains(&c) && c != '\u{FE0F}' && c != '\u{FE0E}' && c != '\u{200D}')
+        .collect();
+
+    let mut cur = normalize_node_name(stripped_emoji.trim());
+    cur = cur
+        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '|' | '•' | '/' | ':' | '-'))
+        .trim()
+        .to_string();
+
+    const KNOWN_CODES: &[&str] = &[
+        "SE", "FI", "DE", "NL", "US", "GB", "UK", "FR", "RU", "TR", "PL", "EE", "LV", "LT",
+        "CH", "AT", "CZ", "JP", "SG", "CA", "KZ", "UA", "HK", "TW", "KR", "AU", "BR", "IT",
+        "ES", "PT", "NO", "DK", "IE", "BG", "RO", "MD", "AM", "GE",
+    ];
+
+    let check_code = |candidate: &str, code: &str| -> Option<String> {
+        let up = candidate.to_ascii_uppercase();
+        if up.starts_with('[') && up.len() > code.len() + 2 {
+            let inner = &up[1..];
+            if inner.starts_with(code) && inner[code.len()..].starts_with(']') {
+                let rest = candidate[1 + code.len() + 1..]
+                    .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '|' | ':' | '•'))
+                    .trim();
+                if !rest.is_empty() {
+                    return Some(rest.to_string());
+                }
+            }
+        }
+        if up.starts_with('(') && up.len() > code.len() + 2 {
+            let inner = &up[1..];
+            if inner.starts_with(code) && inner[code.len()..].starts_with(')') {
+                let rest = candidate[1 + code.len() + 1..]
+                    .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '|' | ':' | '•'))
+                    .trim();
+                if !rest.is_empty() {
+                    return Some(rest.to_string());
+                }
+            }
+        }
+        if up.starts_with(code) && candidate.len() > code.len() {
+            let after = &candidate[code.len()..];
+            if let Some(first_ch) = after.chars().next() {
+                if matches!(first_ch, '-' | '_' | ' ' | '|' | ':' | '•') {
+                    let rest = after
+                        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '|' | ':' | '•'))
+                        .trim();
+                    if !rest.is_empty() {
+                        return Some(rest.to_string());
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    // Pass 1: explicit detected country code (e.g. `SE-` or `SE `), repeat up to twice for `SE SE-...`
+    if let Some(cc) = country_code {
+        let up_cc = cc.trim().to_ascii_uppercase();
+        if up_cc.len() == 2 {
+            for _ in 0..2 {
+                if let Some(next) = check_code(&cur, &up_cc) {
+                    cur = next;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Pass 2: any known ISO-2 country prefix (repeat once in case `S E SE-...` became `SE-...`)
+    for _ in 0..2 {
+        let mut changed = false;
+        for &code in KNOWN_CODES {
+            if let Some(next) = check_code(&cur, code) {
+                cur = next;
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let collapsed: String = cur.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        raw.trim().to_string()
+    } else {
+        collapsed
+    }
+}

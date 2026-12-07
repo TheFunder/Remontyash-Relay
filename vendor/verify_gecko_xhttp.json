@@ -1,0 +1,47 @@
+{
+  "mixed-port": 17890,
+  "mode": "rule",
+  "geodata-mode": true,
+  "geo-auto-update": false,
+  "proxies": [
+    {
+      "name": "test-gecko",
+      "type": "hysteria2",
+      "server": "127.0.0.1",
+      "port": 443,
+      "password": "secret",
+      "obfs": "gecko",
+      "obfs-password": "gecko-secret",
+      "sni": "example.com"
+    },
+    {
+      "name": "test-vless-xhttp",
+      "type": "vless",
+      "server": "127.0.0.1",
+      "port": 443,
+      "uuid": "11111111-2222-3333-4444-555555555555",
+      "tls": true,
+      "servername": "example.com",
+      "network": "xhttp",
+      "xhttp-opts": {
+        "path": "/xhttp",
+        "mode": "auto"
+      }
+    }
+  ],
+  "proxy-groups": [
+    {
+      "name": "PROXY",
+      "type": "select",
+      "proxies": [
+        "test-gecko",
+        "test-vless-xhttp"
+      ]
+    }
+  ],
+  "rules": [
+    "GEOSITE,category-ru,DIRECT",
+    "GEOIP,RU,DIRECT",
+    "MATCH,PROXY"
+  ]
+}
