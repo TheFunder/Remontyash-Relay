@@ -312,7 +312,7 @@ impl Default for StoredConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZapretPreset {
     pub id: String,
     pub name: String,
@@ -320,7 +320,7 @@ pub struct ZapretPreset {
     pub file_path: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppTrafficRow {
     pub process_name: String,
     pub active_connections: usize,
@@ -328,14 +328,14 @@ pub struct AppTrafficRow {
     pub up_bytes: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LogLevel {
     Info,
     Warn,
     Error,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogEntry {
     pub timestamp: String,
     pub source: String,
@@ -343,7 +343,7 @@ pub struct LogEntry {
     pub message: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateInfo {
     pub tag: String,
     pub current_version: String,
@@ -353,7 +353,7 @@ pub struct UpdateInfo {
     pub notes: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum UpdateState {
     #[default]
     Idle,
@@ -378,7 +378,7 @@ pub enum UpdateState {
     Failed(String),
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UiSnapshot {
     pub connection: ConnectionState,
     pub connected_since: Option<i64>,
@@ -402,7 +402,7 @@ pub struct UiSnapshot {
     pub migration_notice: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum UiAction {
     ConnectSelected,
     QuickConnect,

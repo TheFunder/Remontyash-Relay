@@ -4,8 +4,11 @@
 
 # Build & packaging outputs
 /dist/
+/dist-web/
+/node_modules/
 /vendor/downloads/
 /temp_ref/
+__pycache__/
 
 # Windows generated resources / binaries
 *.exe

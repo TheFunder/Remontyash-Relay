@@ -1,0 +1,258 @@
+export type ConnectionState =
+  | "Disconnected"
+  | "Connecting"
+  | "Connected"
+  | { Error: string };
+
+export type ConnectionMode = "Local" | "SystemProxy" | "VpnTun";
+export type RoutingMode = "AllExceptRu" | "Global" | "OnlyRu";
+export type BackdropPreset =
+  | "SpotifyWrapped"
+  | "GraphiteCore"
+  | "KernelMatrix"
+  | "BiosMidnight"
+  | "ThermalThrottling"
+  | "CyberdeckCrt"
+  | "SiliconFrost";
+
+export type Protocol =
+  | "Vless"
+  | "Hysteria2"
+  | "Trojan"
+  | "Shadowsocks"
+  | "Tuic"
+  | "WireGuard"
+  | "Anytls"
+  | "Socks5"
+  | "Http";
+
+export interface RealityParams {
+  public_key: string;
+  short_id: string;
+  spider_x: string | null;
+}
+
+export interface ObfsParams {
+  kind: string;
+  password: string;
+  min_packet_size: number | null;
+  max_packet_size: number | null;
+}
+
+export interface TransportParams {
+  network: string;
+  path: string | null;
+  host: string | null;
+  mode: string | null;
+  service_name: string | null;
+}
+
+export interface ServerNode {
+  id: string;
+  name: string;
+  group: string;
+  sub_id: string | null;
+  country_code: string | null;
+  protocol: Protocol;
+  server: string;
+  port: number;
+  mport: string | null;
+  credential: string;
+  flow: string | null;
+  tls: boolean;
+  sni: string | null;
+  alpn: string[];
+  fingerprint: string | null;
+  skip_cert_verify: boolean;
+  pin_sha256: string | null;
+  reality: RealityParams | null;
+  obfs: ObfsParams | null;
+  up_mbps: number | null;
+  down_mbps: number | null;
+  transport: TransportParams;
+  cipher: string | null;
+  raw_proxy_config?: unknown;
+  extra_params?: Record<string, unknown> | null;
+  delay_ms: number | null;
+  raw_uri: string | null;
+}
+
+export interface Subscription {
+  id: string;
+  name: string;
+  url: string;
+  updated_at: string | null;
+  node_count: number;
+  last_error: string | null;
+  is_mikan_panel: boolean;
+  mikan_conn: string | null;
+  update_interval_hours: number | null;
+  used_bytes: number | null;
+  total_bytes: number | null;
+  expire_ts: number | null;
+  web_page_url: string | null;
+}
+
+export interface AppSettings {
+  dark_mode: boolean;
+  backdrop_preset: BackdropPreset;
+  backdrop_intensity: number;
+  backdrop_animated: boolean;
+  connection_mode: ConnectionMode;
+  routing_mode: RoutingMode;
+  selected_server_id: string | null;
+  zapret_enabled: boolean;
+  selected_zapret_preset: string;
+  auto_connect_on_start: boolean;
+  start_minimized: boolean;
+  auto_start_with_windows: boolean;
+  game_filter: boolean;
+  favorite_server_ids: string[];
+  seen_announcement_id: string | null;
+  show_mascot: boolean;
+  snow_enabled: boolean;
+}
+
+export interface ZapretPreset {
+  id: string;
+  name: string;
+  description: string;
+  file_path: string;
+}
+
+export interface AppTrafficRow {
+  process_name: string;
+  active_connections: number;
+  down_bytes: number;
+  up_bytes: number;
+}
+
+export type LogLevel = "Info" | "Warn" | "Error";
+
+export interface LogEntry {
+  timestamp: string;
+  source: string;
+  level: LogLevel;
+  message: string;
+}
+
+export type UpdateState =
+  | "Idle"
+  | "Checking"
+  | { UpToDate: { version: string } }
+  | {
+      Downloading: {
+        tag: string;
+        progress_pct: number;
+        downloaded: number;
+        total: number;
+      };
+    }
+  | { Downloaded: { tag: string; installer_path: string; notes: string } }
+  | { Installing: { tag: string } }
+  | { Failed: string };
+
+export interface UiSnapshot {
+  connection: ConnectionState;
+  connected_since: number | null;
+  connected_server: ServerNode | null;
+  is_admin: boolean;
+  zapret_running: boolean;
+  active_zapret_preset: string | null;
+  settings: AppSettings;
+  subscriptions: Subscription[];
+  nodes: ServerNode[];
+  zapret_presets: ZapretPreset[];
+  testing_delays: boolean;
+  updating_subs: boolean;
+  download_bps: number;
+  upload_bps: number;
+  session_down: number;
+  session_up: number;
+  app_traffic: AppTrafficRow[];
+  logs: LogEntry[];
+  update_state: UpdateState;
+  migration_notice: string | null;
+}
+
+export type Action =
+  | "ConnectSelected"
+  | "QuickConnect"
+  | "Disconnect"
+  | "RestartCore"
+  | "RefreshAllSubscriptions"
+  | "TestAllDelays"
+  | "ClearLogs"
+  | "ResetSystemProxy"
+  | "OpenDataDir"
+  | "CheckUpdates"
+  | "InstallDownloadedUpdate"
+  | "RelaunchElevated"
+  | "Shutdown"
+  | { SelectServer: string }
+  | { ToggleFavoriteServer: string }
+  | { DeleteServer: string }
+  | { ImportTextOrUri: string }
+  | { AddSubscription: { name: string; url: string } }
+  | { RefreshSubscription: string }
+  | { DeleteSubscription: string }
+  | { SetConnectionMode: ConnectionMode }
+  | { SetRoutingMode: RoutingMode }
+  | { SetDarkMode: boolean }
+  | { SetBackdropPreset: BackdropPreset }
+  | { SetBackdropIntensity: number }
+  | { SetBackdropAnimated: boolean }
+  | { SetShowMascot: boolean }
+  | { SetSnowEnabled: boolean }
+  | { SetAutoConnect: boolean }
+  | { SetStartMinimized: boolean }
+  | { SetAutoStart: boolean }
+  | { SetGameFilter: boolean }
+  | { ToggleZapret: boolean }
+  | { SelectZapretPreset: string }
+  | { MarkAnnouncementRead: string };
+
+export interface AppMeta {
+  displayName: string;
+  version: string;
+  dataDir: string;
+  mixedProxyPort: number;
+  clashApiAddr: string;
+  githubRepo: string;
+}
+
+export interface MinigameRecords {
+  block_blast_best: number;
+  snake_best: number;
+}
+
+export type Tab =
+  | "home"
+  | "servers"
+  | "zapret"
+  | "traffic"
+  | "logs"
+  | "updates"
+  | "settings";
+
+export const BACKDROP_PRESETS: Array<{ id: BackdropPreset; label: string }> = [
+  { id: "SpotifyWrapped", label: "Spotify Wrapped" },
+  { id: "GraphiteCore", label: "Graphite Core" },
+  { id: "KernelMatrix", label: "Kernel Matrix" },
+  { id: "BiosMidnight", label: "BIOS Midnight" },
+  { id: "ThermalThrottling", label: "Thermal Throttling" },
+  { id: "CyberdeckCrt", label: "Cyberdeck CRT" },
+  { id: "SiliconFrost", label: "Silicon Frost" },
+];
+
+export const CONNECTION_MODES: Array<{ id: ConnectionMode; label: string }> = [
+  { id: "Local", label: "Local" },
+  { id: "SystemProxy", label: "System proxy" },
+  { id: "VpnTun", label: "VPN (TUN)" },
+];
+
+export const ROUTING_MODES: Array<{ id: RoutingMode; label: string }> = [
+  { id: "AllExceptRu", label: "Всё кроме РФ" },
+  { id: "Global", label: "Глобальный" },
+  { id: "OnlyRu", label: "Только РФ" },
+];

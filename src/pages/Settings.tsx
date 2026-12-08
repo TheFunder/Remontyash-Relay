@@ -1,0 +1,566 @@
+import { useEffect, useState } from "react";
+import type { CSSProperties, ReactNode } from "react";
+import {
+  BACKDROP_PRESETS,
+  CONNECTION_MODES,
+  ROUTING_MODES,
+  type AppSettings,
+  type BackdropPreset,
+  type ConnectionState,
+  type ZapretPreset,
+} from "../types";
+import type { PageProps } from "./types";
+import {
+  FieldRow,
+  GlassCard,
+  Nested,
+  PageTitle,
+  PillSwitch,
+  SectionLabel,
+  Toggle,
+} from "../components/ui";
+import { Icon, type IconName } from "../components/Icons";
+
+type SettingsSection = "general" | "startup" | "network" | "core" | "advanced";
+
+const SECTIONS: Array<{ value: SettingsSection; label: string }> = [
+  { value: "general", label: "Интерфейс" },
+  { value: "startup", label: "Запуск" },
+  { value: "network", label: "Сеть" },
+  { value: "core", label: "Ядро / Zapret" },
+  { value: "advanced", label: "Дополнительно" },
+];
+
+export function SettingsPage({ snapshot, meta, act, navigate, onClearSnow }: PageProps) {
+  const [section, setSection] = useState<SettingsSection>("general");
+  const settings = snapshot.settings;
+
+  return (
+    <div className="page">
+      <PageTitle>Настройки</PageTitle>
+
+      <div className="mt-2.5 shrink-0 overflow-x-auto scroll-thin pb-0.5">
+        <PillSwitch options={SECTIONS} value={section} onChange={setSection} />
+      </div>
+
+      <div className="page-scroll mt-3 pb-1">
+        <div className="flex max-w-[920px] flex-col gap-2">
+          {section === "general" ? (
+            <GeneralSection settings={settings} act={act} onClearSnow={onClearSnow} />
+          ) : null}
+          {section === "startup" ? (
+            <StartupSection settings={settings} isAdmin={snapshot.is_admin} act={act} />
+          ) : null}
+          {section === "network" ? (
+            <NetworkSection settings={settings} meta={meta} act={act} />
+          ) : null}
+          {section === "core" ? (
+            <CoreSection
+              connection={snapshot.connection}
+              settings={settings}
+              zapretPresets={snapshot.zapret_presets}
+              act={act}
+            />
+          ) : null}
+          {section === "advanced" ? (
+            <AdvancedSection
+              meta={meta}
+              isAdmin={snapshot.is_admin}
+              act={act}
+              onNavigate={navigate}
+            />
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SettingsCard({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <GlassCard radius={22}>
+      <SectionLabel>{label}</SectionLabel>
+      <div className="mt-2.5 flex flex-col gap-2">{children}</div>
+    </GlassCard>
+  );
+}
+
+function ActionButton({
+  children,
+  onClick,
+  icon,
+  title,
+  ariaLabel,
+  accent,
+}: {
+  children: ReactNode;
+  onClick: () => void;
+  icon?: IconName;
+  title?: string;
+  ariaLabel?: string;
+  accent?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      className={`btn ${accent ? "btn-accent" : "btn-glass"} h-8 shrink-0 px-3 text-[12px]`}
+      onClick={onClick}
+      title={title}
+      aria-label={ariaLabel}
+    >
+      {icon ? <Icon name={icon} size={14} /> : null}
+      {children}
+    </button>
+  );
+}
+
+function SwitchRow({
+  title,
+  subtitle,
+  checked,
+  onChange,
+}: {
+  title: ReactNode;
+  subtitle?: ReactNode;
+  checked: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <FieldRow title={title} subtitle={subtitle}>
+      <Toggle
+        checked={checked}
+        onChange={onChange}
+        label={typeof title === "string" ? title : "Переключатель"}
+      />
+    </FieldRow>
+  );
+}
+
+function SelectBox({
+  value,
+  onChange,
+  ariaLabel,
+  dark,
+  width,
+  children,
+}: {
+  value: string | number;
+  onChange: (value: string) => void;
+  ariaLabel: string;
+  dark: boolean;
+  width: number;
+  children: ReactNode;
+}) {
+  return (
+    <div className="relative shrink-0" style={{ width }}>
+      <select
+        aria-label={ariaLabel}
+        className="input w-full cursor-pointer appearance-none"
+        value={value}
+        style={{ colorScheme: dark ? "dark" : "light", paddingRight: 34 }}
+        onChange={(event) => onChange(event.target.value)}
+      >
+        {children}
+      </select>
+      <Icon
+        name="chevron-down"
+        size={14}
+        className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2"
+        style={{ color: "var(--text-muted)" }}
+      />
+    </div>
+  );
+}
+
+function InfoLine({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex items-center justify-between gap-4">
+      <span className="text-[13px] leading-snug" style={{ color: "var(--text-2)" }}>
+        {label}
+      </span>
+      <span className="shrink-0 font-mono text-[12.5px]" style={{ color: "var(--text-1)" }}>
+        {value}
+      </span>
+    </div>
+  );
+}
+
+function DataDirRow({ dataDir, act }: { dataDir: string; act: PageProps["act"] }) {
+  return (
+    <FieldRow
+      title="Папка конфигурации и логов"
+      subtitle={
+        <span className="block truncate font-mono text-[11px] select-text" title={dataDir}>
+          {dataDir}
+        </span>
+      }
+    >
+      <ActionButton icon="folder" onClick={() => act("OpenDataDir")}>
+        Открыть папку
+      </ActionButton>
+    </FieldRow>
+  );
+}
+
+function AdminRow({ isAdmin, act }: { isAdmin: boolean; act: PageProps["act"] }) {
+  return (
+    <FieldRow
+      title={
+        <span
+          className="text-[13px] leading-snug"
+          style={{ color: isAdmin ? "var(--accent)" : "var(--warn)" }}
+        >
+          {isAdmin
+            ? "Права администратора: активны (TUN и Zapret готовы)"
+            : "Права администратора: ограниченные (ошибка UAC 740)"}
+        </span>
+      }
+    >
+      {!isAdmin ? (
+        <ActionButton icon="shield" accent onClick={() => act("RelaunchElevated")}>
+          Перезапустить с UAC
+        </ActionButton>
+      ) : null}
+    </FieldRow>
+  );
+}
+
+function GeneralSection({
+  settings,
+  act,
+  onClearSnow,
+}: {
+  settings: AppSettings;
+  act: PageProps["act"];
+  onClearSnow?: () => void;
+}) {
+  const [intensity, setIntensity] = useState(settings.backdrop_intensity);
+  const [adjusting, setAdjusting] = useState(false);
+
+  useEffect(() => {
+    if (!adjusting) setIntensity(settings.backdrop_intensity);
+  }, [adjusting, settings.backdrop_intensity]);
+
+  const safeIntensity = Math.max(0, Math.min(100, intensity));
+
+  return (
+    <SettingsCard label="ОФОРМЛЕНИЕ И ЖИВОЙ FBM-ФОН">
+      <FieldRow title="Тема интерфейса">
+        <PillSwitch
+          options={[
+            { value: true, label: "Тёмная" },
+            { value: false, label: "Светлая" },
+          ]}
+          value={settings.dark_mode}
+          onChange={(next) => act({ SetDarkMode: next })}
+        />
+      </FieldRow>
+
+      <FieldRow title="Пресет fBm-градиента">
+        <SelectBox
+          ariaLabel="Пресет fBm-градиента"
+          dark={settings.dark_mode}
+          width={220}
+          value={settings.backdrop_preset}
+          onChange={(value) => act({ SetBackdropPreset: value as BackdropPreset })}
+        >
+          {BACKDROP_PRESETS.map((preset) => (
+            <option key={preset.id} value={preset.id}>
+              {preset.label}
+            </option>
+          ))}
+        </SelectBox>
+      </FieldRow>
+
+      <FieldRow title="Интенсивность волн фона">
+        <div className="flex shrink-0 items-center gap-2.5">
+          <input
+            type="range"
+            min={0}
+            max={100}
+            step={1}
+            value={safeIntensity}
+            aria-label="Интенсивность волн фона"
+            className="range w-[212px] sm:w-[228px]"
+            style={{ "--fill": `${safeIntensity}%` } as CSSProperties}
+            onFocus={() => setAdjusting(true)}
+            onBlur={() => setAdjusting(false)}
+            onChange={(event) => {
+              const next = Number(event.target.value);
+              setIntensity(next);
+              act({ SetBackdropIntensity: next });
+            }}
+          />
+          <span className="w-9 text-right font-mono text-[11.5px]" style={{ color: "var(--text-2)" }}>
+            {safeIntensity}%
+          </span>
+        </div>
+      </FieldRow>
+
+      <SwitchRow
+        title="Живая анимация волн фона"
+        checked={settings.backdrop_animated}
+        onChange={(next) => act({ SetBackdropAnimated: next })}
+      />
+
+      <SwitchRow
+        title="Персонаж Рем в углу главного экрана"
+        checked={settings.show_mascot}
+        onChange={(next) => act({ SetShowMascot: next })}
+      />
+
+      <SwitchRow
+        title="Зимний снегопад и сугробы"
+        checked={settings.snow_enabled}
+        onChange={(next) => act({ SetSnowEnabled: next })}
+      />
+
+      {settings.snow_enabled ? (
+        <FieldRow title="Накопленный снежный покров снизу">
+          <ActionButton
+            title="Очистить сугробы"
+            ariaLabel="Очистить сугробы"
+            onClick={() => onClearSnow?.()}
+          >
+            Смести сугробы
+          </ActionButton>
+        </FieldRow>
+      ) : null}
+    </SettingsCard>
+  );
+}
+
+function StartupSection({
+  settings,
+  isAdmin,
+  act,
+}: {
+  settings: AppSettings;
+  isAdmin: boolean;
+  act: PageProps["act"];
+}) {
+  return (
+    <SettingsCard label="ЗАПУСК И ПРИВИЛЕГИИ WINDOWS">
+      <SwitchRow
+        title="Автоподключение при запуске"
+        checked={settings.auto_connect_on_start}
+        onChange={(next) => act({ SetAutoConnect: next })}
+      />
+
+      <SwitchRow
+        title="Быстрый автозапуск вместе с Windows"
+        subtitle="Мгновенный запуск при входе в систему через Планировщик задач (0 сек)"
+        checked={settings.auto_start_with_windows}
+        onChange={(next) => act({ SetAutoStart: next })}
+      />
+
+      <SwitchRow
+        title="Запускать свёрнутым в трей"
+        checked={settings.start_minimized}
+        onChange={(next) => act({ SetStartMinimized: next })}
+      />
+
+      <AdminRow isAdmin={isAdmin} act={act} />
+    </SettingsCard>
+  );
+}
+
+function NetworkSection({
+  settings,
+  meta,
+  act,
+}: {
+  settings: AppSettings;
+  meta: PageProps["meta"];
+  act: PageProps["act"];
+}) {
+  return (
+    <SettingsCard label="СЕТЬ И МАРШРУТИЗАЦИЯ">
+      <FieldRow title="Режим подключения">
+        <PillSwitch
+          options={CONNECTION_MODES.map((mode) => ({ value: mode.id, label: mode.label }))}
+          value={settings.connection_mode}
+          onChange={(next) => act({ SetConnectionMode: next })}
+        />
+      </FieldRow>
+
+      <FieldRow title="Правила маршрутизации">
+        <PillSwitch
+          options={ROUTING_MODES.map((mode) => ({ value: mode.id, label: mode.label }))}
+          value={settings.routing_mode}
+          onChange={(next) => act({ SetRoutingMode: next })}
+        />
+      </FieldRow>
+
+      <Nested className="flex flex-col gap-1.5 p-3.5">
+        <InfoLine
+          label="Локальный прокси-порт (Mixed HTTP/SOCKS5)"
+          value={`127.0.0.1:${meta.mixedProxyPort}`}
+        />
+        <InfoLine label="Локальный Clash API (телеметрия ядра)" value={meta.clashApiAddr} />
+      </Nested>
+    </SettingsCard>
+  );
+}
+
+function connectionView(connection: ConnectionState): { label: string; color: string; live: boolean } {
+  if (connection === "Connected") {
+    return {
+      label: "Ядро Citrus: подключено",
+      color: "var(--accent)",
+      live: false,
+    };
+  }
+  if (connection === "Connecting") {
+    return {
+      label: "Ядро Citrus: запуск...",
+      color: "var(--warn)",
+      live: true,
+    };
+  }
+  if (connection === "Disconnected") {
+    return {
+      label: "Ядро Citrus: остановлено",
+      color: "var(--text-muted)",
+      live: false,
+    };
+  }
+  return {
+    label: connection.Error || "Ошибка ядра Citrus",
+    color: "var(--danger)",
+    live: false,
+  };
+}
+
+function CoreSection({
+  connection,
+  settings,
+  zapretPresets,
+  act,
+}: {
+  connection: ConnectionState;
+  settings: AppSettings;
+  zapretPresets: ZapretPreset[];
+  act: PageProps["act"];
+}) {
+  const status = connectionView(connection);
+  const coreActive = connection === "Connected" || connection === "Connecting";
+  const presetIndex = Math.max(
+    0,
+    zapretPresets.findIndex((preset) => preset.id === settings.selected_zapret_preset),
+  );
+
+  return (
+    <SettingsCard label="ЯДРО CITRUS И ZAPRET 2.0.0">
+      <FieldRow
+        title={
+          <span className="flex min-w-0 items-center gap-2">
+            <span
+              className={`dot ${status.live ? "dot-live" : ""}`}
+              style={{ background: status.color, color: status.color }}
+            />
+            <span className="truncate" title={status.label}>
+              {status.label}
+            </span>
+          </span>
+        }
+      >
+        <ActionButton icon="restart" onClick={() => act("RestartCore")}>
+          {coreActive ? "Перезапустить ядро" : "Запустить ядро"}
+        </ActionButton>
+      </FieldRow>
+
+      <SwitchRow
+        title="Включить Zapret 2.0.0 (winws2.exe)"
+        checked={settings.zapret_enabled}
+        onChange={(next) => act({ ToggleZapret: next })}
+      />
+
+      <SwitchRow
+        title="GameFilter (порты 1024–65535 TCP/UDP)"
+        checked={settings.game_filter}
+        onChange={(next) => act({ SetGameFilter: next })}
+      />
+
+      <FieldRow title="Активная стратегия Zapret">
+        {zapretPresets.length === 0 ? (
+          <span className="font-mono text-[12px]" style={{ color: "var(--text-muted)" }}>
+            Стратегии не найдены
+          </span>
+        ) : (
+          <SelectBox
+            ariaLabel="Активная стратегия Zapret"
+            dark={settings.dark_mode}
+            width={230}
+            value={presetIndex}
+            onChange={(value) => {
+              const preset = zapretPresets[Number(value)];
+              if (preset) act({ SelectZapretPreset: preset.id });
+            }}
+          >
+            {zapretPresets.map((preset, index) => (
+              <option key={preset.id} value={index}>
+                {preset.name}
+              </option>
+            ))}
+          </SelectBox>
+        )}
+      </FieldRow>
+    </SettingsCard>
+  );
+}
+
+function AdvancedSection({
+  meta,
+  isAdmin,
+  act,
+  onNavigate,
+}: {
+  meta: PageProps["meta"];
+  isAdmin: boolean;
+  act: PageProps["act"];
+  onNavigate: PageProps["navigate"];
+}) {
+  return (
+    <SettingsCard label="ДИАГНОСТИКА И ДАННЫЕ">
+      <DataDirRow dataDir={meta.dataDir} act={act} />
+
+      <FieldRow title="Сбросить настройки системного прокси Windows">
+        <ActionButton icon="refresh" onClick={() => act("ResetSystemProxy")}>
+          Сбросить прокси
+        </ActionButton>
+      </FieldRow>
+
+      <div className="mt-1 flex items-center justify-between gap-3 px-1">
+        <SectionLabel>О ПРИЛОЖЕНИИ</SectionLabel>
+        <button
+          type="button"
+          className="text-[11px] font-semibold hover:underline"
+          style={{ color: "var(--accent)" }}
+          onClick={() => onNavigate("updates")}
+        >
+          Проверить обновления
+        </button>
+      </div>
+
+      <FieldRow title="GitHub-репозиторий">
+        <span
+          className="inline-block max-w-[320px] truncate align-middle font-mono text-[12px] select-text"
+          title={`https://github.com/${meta.githubRepo}`}
+          style={{ color: "var(--text-1)" }}
+        >
+          github.com/{meta.githubRepo}
+        </span>
+      </FieldRow>
+
+      <AdminRow isAdmin={isAdmin} act={act} />
+
+      <Nested className="flex items-center gap-2.5 px-3.5 py-3">
+        <Icon name="sparkles" size={15} style={{ color: "var(--accent)" }} />
+        <span className="font-mono text-[11.5px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
+          Remontyash Relay v{meta.version} • TheFunder (MIT) • Ядро Citrus + Zapret 2.0.0
+        </span>
+      </Nested>
+    </SettingsCard>
+  );
+}

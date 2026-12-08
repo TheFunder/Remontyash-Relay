@@ -25,7 +25,14 @@ DIST_DIR = ROOT / "dist"
 STAGE_DIR = DIST_DIR / "stage"
 LICENSES_DIR = STAGE_DIR / "licenses"
 
-GITHUB_API_HEADERS = {"User-Agent": "RemontyashRelay-Builder/2.0"}
+APP_VERSION = "2.1.0"
+APP_VERSION_NUMERIC = "2.1.0.0"
+INSTALLER_VERSION = "2.1.0"
+INSTALLER_NAME = f"RemontyashRelay-{INSTALLER_VERSION}-Setup-windows-x64"
+PORTABLE_NAME = f"RemontyashRelay-{INSTALLER_VERSION}-windows-x64"
+EXE_NAME = "RemontyashConnect.exe"
+
+GITHUB_API_HEADERS = {"User-Agent": "RemontyashRelay-Builder/2.1"}
 
 # Verified release fallbacks in case GitHub API rate limits anonymous requests.
 FALLBACK_CITRUS_URL = (
@@ -49,6 +56,7 @@ GEODATA_LICENSE_URL = (
 ZAPRET_LICENSE_URL = (
     "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/main/LICENSE.txt"
 )
+WINTUN_URL = "https://www.wintun.net/builds/wintun-0.14.1.zip"
 
 
 def download_cached(url: str, dest: Path) -> Path:
@@ -226,6 +234,28 @@ def fetch_zapret(zapret_dir: Path) -> None:
     )
 
 
+def fetch_wintun(core_dir: Path) -> None:
+    """Stages the official Wintun userspace TUN driver used by VPN (TUN) mode."""
+    core_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = download_cached(WINTUN_URL, VENDOR_DIR / "wintun-0.14.1.zip")
+    with zipfile.ZipFile(zip_path) as zf:
+        members = [
+            m for m in zf.namelist()
+            if m.lower().endswith("bin/amd64/wintun.dll")
+        ]
+        if not members:
+            raise RuntimeError(f"wintun.dll (amd64) not found inside {zip_path}")
+        with zf.open(members[0]) as src, (core_dir / "wintun.dll").open("wb") as out:
+            shutil.copyfileobj(src, out)
+    download_text(
+        "https://www.wintun.net/",
+        LICENSES_DIR / "LICENSE-wintun.txt",
+        "Wintun 0.14.1 — WireGuard LLC, MIT / GPL-2.0 dual license\n"
+        "Source: https://www.wintun.net/\n",
+    )
+    print("[verify] wintun.dll staged from official 0.14.1 build")
+
+
 def ensure_ico() -> Path:
     png_src = ASSETS_DIR / "app_icon.png"
     ico_dst = ASSETS_DIR / "app_icon.ico"
@@ -260,90 +290,31 @@ def find_iscc() -> str:
     raise FileNotFoundError("Inno Setup 6 ISCC.exe not found")
 
 
-def compile_rust_binary(ico_path: Path) -> Path:
+def compile_rust_binary() -> Path:
+    """Builds the Vite bundle and the Tauri v2 release binary."""
     DIST_DIR.mkdir(parents=True, exist_ok=True)
-    rc_exe = find_rc_exe()
-    link_args: list[str] = []
 
-    if rc_exe:
-        manifest_file = DIST_DIR / "app.manifest"
-        manifest_file.write_text(
-            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
-            '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">\n'
-            '  <assemblyIdentity version="2.0.3.0" processorArchitecture="amd64" '
-            'name="TheFunder.RemontyashRelay" type="win32"/>\n'
-            '  <description>Remontyash Relay</description>\n'
-            '  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">\n'
-            '    <security>\n'
-            '      <requestedPrivileges>\n'
-            '        <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>\n'
-            '      </requestedPrivileges>\n'
-            '    </security>\n'
-            '  </trustInfo>\n'
-            '  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">\n'
-            '    <application>\n'
-            '      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>\n'
-            '      <supportedOS Id="{1f676c76-80e1-4239-95bb-83d0f6d0da78}"/>\n'
-            '      <supportedOS Id="{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}"/>\n'
-            '    </application>\n'
-            '  </compatibility>\n'
-            '  <application xmlns="urn:schemas-microsoft-com:asm.v3">\n'
-            '    <windowsSettings>\n'
-            '      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>\n'
-            '    </windowsSettings>\n'
-            '  </application>\n'
-            '</assembly>\n',
-            encoding="utf-8",
-        )
-        rc_file = DIST_DIR / "app.rc"
-        res_file = DIST_DIR / "app.res"
-        ico_escaped = str(ico_path).replace("\\", "\\\\")
-        manifest_escaped = str(manifest_file).replace("\\", "\\\\")
-        rc_file.write_text(
-            f'1 ICON "{ico_escaped}"\n'
-            f'1 24 "{manifest_escaped}"\n'
-            '1 VERSIONINFO\n'
-            'FILEVERSION 2,0,3,0\n'
-            'PRODUCTVERSION 2,0,3,0\n'
-            'BEGIN\n'
-            '  BLOCK "StringFileInfo"\n'
-            '  BEGIN\n'
-            '    BLOCK "040904B0"\n'
-            '    BEGIN\n'
-            '      VALUE "CompanyName", "TheFunder"\n'
-            '      VALUE "FileDescription", "Remontyash Relay"\n'
-            '      VALUE "FileVersion", "2.0.3.0"\n'
-            '      VALUE "InternalName", "RemontyashConnect"\n'
-            '      VALUE "LegalCopyright", "Copyright (c) 2026 TheFunder"\n'
-            '      VALUE "OriginalFilename", "RemontyashConnect.exe"\n'
-            '      VALUE "ProductName", "Remontyash Relay"\n'
-            '      VALUE "ProductVersion", "2.0.3.0"\n'
-            '    END\n'
-            '  END\n'
-            '  BLOCK "VarFileInfo"\n'
-            '  BEGIN\n'
-            '    VALUE "Translation", 0x0409, 1200\n'
-            '  END\n'
-            'END\n',
-            encoding="ascii",
-        )
-        subprocess.run([rc_exe, "/nologo", "/fo", str(res_file), str(rc_file)], check=True)
-        link_args = ["-C", f"link-arg={res_file}"]
+    npm = shutil.which("npm.cmd") or shutil.which("npm")
+    if not npm:
+        raise FileNotFoundError("npm was not found in PATH")
+    print("[npm] npm run build")
+    subprocess.run([npm, "run", "build"], cwd=ROOT, check=True)
 
     cmd = [
         "cargo",
-        "rustc",
+        "build",
         "--release",
         "-p",
-        "rc-app",
+        "remontyash-relay",
         "--bin",
         "RemontyashConnect",
-        "--",
-        *link_args,
+        "--features",
+        "custom-protocol",
     ]
     print("[cargo]", " ".join(cmd))
     subprocess.run(cmd, cwd=ROOT, check=True)
-    exe_path = ROOT / "target" / "release" / "RemontyashConnect.exe"
+
+    exe_path = ROOT / "target" / "release" / EXE_NAME
     if not exe_path.is_file():
         raise FileNotFoundError(f"Expected built binary at {exe_path}")
     return exe_path
@@ -354,8 +325,11 @@ def main() -> int:
     parser.add_argument("--no-zip", action="store_true", help="Build installer without zip bundle")
     args = parser.parse_args()
 
-    ico_path = ensure_ico()
+    ensure_ico()
     STAGE_DIR.mkdir(parents=True, exist_ok=True)
+    # The Tauri client embeds fonts and mascot frames in the WebView bundle;
+    # drop the legacy egui asset folder if an older build left it behind.
+    shutil.rmtree(STAGE_DIR / "assets", ignore_errors=True)
     LICENSES_DIR.mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / "LICENSE", LICENSES_DIR / "LICENSE-RemontyashConnect.txt")
     (LICENSES_DIR / "LICENSE-fonts-OFL.txt").write_text(
@@ -368,34 +342,28 @@ def main() -> int:
     zapret_dir = STAGE_DIR / "zapret"
     fetch_citrus(core_dir)
     fetch_geodata(core_dir)
+    fetch_wintun(core_dir)
     verify_citrus_gecko_config(core_dir)
     fetch_zapret(zapret_dir)
+    shutil.copy2(core_dir / "wintun.dll", STAGE_DIR / "wintun.dll")
     shutil.copytree(LICENSES_DIR, DIST_DIR / "licenses", dirs_exist_ok=True)
 
-    built_exe = compile_rust_binary(ico_path)
-    shutil.copy2(built_exe, STAGE_DIR / "RemontyashConnect.exe")
-
-    # Bundle animated mascot PNG frames (custom videos can be converted via:
-    # `ffmpeg -i rem.mov -vf fps=24 assets/mascot/frame_%03d.png`)
-    mascot_src = ROOT / "assets" / "mascot"
-    if mascot_src.is_dir():
-        mascot_dst = STAGE_DIR / "assets" / "mascot"
-        shutil.copytree(mascot_src, mascot_dst, dirs_exist_ok=True)
-        cnt = sum(1 for p in mascot_dst.glob("*.png"))
-        print(f"[assets] Staged {cnt} mascot PNG frames -> {mascot_dst}")
+    built_exe = compile_rust_binary()
+    shutil.copy2(built_exe, STAGE_DIR / EXE_NAME)
+    print(f"[stage] {EXE_NAME} -> {STAGE_DIR}")
 
     iscc = find_iscc()
     iss_path = ROOT / "installer" / "RemontyashRelay.iss"
     print(f"[inno] Compiling {iss_path}")
     subprocess.run([iscc, str(iss_path)], cwd=ROOT, check=True)
 
-    setup_exe = DIST_DIR / "RemontyashRelay-2.0.3-Setup-windows-x64.exe"
+    setup_exe = DIST_DIR / f"{INSTALLER_NAME}.exe"
     if not setup_exe.is_file():
         raise FileNotFoundError(f"Installer missing at {setup_exe}")
     print(f"[done] Installer ready: {setup_exe} ({setup_exe.stat().st_size:,} B)")
 
     if not args.no_zip:
-        zip_out = shutil.make_archive(str(DIST_DIR / "RemontyashRelay-2.0.3-windows-x64"), "zip", STAGE_DIR)
+        zip_out = shutil.make_archive(str(DIST_DIR / PORTABLE_NAME), "zip", STAGE_DIR)
         print(f"[done] Portable archive: {zip_out}")
 
     return 0

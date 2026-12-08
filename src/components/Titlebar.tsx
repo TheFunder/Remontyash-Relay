@@ -1,0 +1,141 @@
+import { useEffect, useState } from "react";
+import type { AppSettings, Subscription, Tab } from "../types";
+import {
+  windowHide,
+  windowIsMaximized,
+  windowMinimize,
+  windowStartDrag,
+  windowToggleMaximize,
+} from "../lib/api";
+import { Icon } from "./Icons";
+import { Tooltip } from "./ui";
+
+export function Titlebar({
+  settings,
+  subscriptions,
+  unread,
+  onToggleTheme,
+  onOpenAnnouncement,
+  onNavigate,
+}: {
+  settings: AppSettings;
+  subscriptions: Subscription[];
+  unread: boolean;
+  onToggleTheme: () => void;
+  onOpenAnnouncement: () => void;
+  onNavigate: (tab: Tab) => void;
+}) {
+  const [maximized, setMaximized] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    const sync = async () => {
+      const next = await windowIsMaximized().catch(() => false);
+      if (alive) setMaximized(next);
+    };
+    void sync();
+    const timer = window.setInterval(() => void sync(), 1200);
+    window.addEventListener("resize", sync);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+      window.removeEventListener("resize", sync);
+    };
+  }, []);
+
+  const profile = subscriptions.find((s) => s.name.trim())?.name.trim() ?? "Профиль TheFunder";
+  const display = Array.from(profile).slice(0, 18).join("");
+
+  const beginDrag = (event: React.PointerEvent) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    void windowStartDrag();
+  };
+
+  return (
+    <header className="topbar shrink-0">
+      <button
+        type="button"
+        className="profile-pill"
+        onClick={() => onNavigate("servers")}
+        aria-label="Профиль и подписки"
+      >
+        <span className="avatar">TF</span>
+        <span className="truncate text-[12.5px] font-semibold" style={{ color: "var(--text-1)" }}>
+          {display}
+        </span>
+        <Icon name="chevron-down" size={13} className="ml-auto shrink-0" />
+      </button>
+
+      <div
+        className="topbar-drag"
+        onPointerDown={beginDrag}
+        onDoubleClick={() => void windowToggleMaximize()}
+        aria-hidden="true"
+      />
+
+      <div className="flex items-center gap-2 ml-auto relative z-10">
+        <Tooltip tip="Уведомления">
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onOpenAnnouncement}
+            aria-label="Уведомления"
+          >
+            <Icon name="bell" size={17} />
+            {unread ? (
+              <span
+                className="absolute rounded-full"
+                style={{
+                  top: 6,
+                  right: 6,
+                  width: 6,
+                  height: 6,
+                  background: "var(--accent)",
+                  boxShadow: "0 0 8px var(--accent)",
+                }}
+              />
+            ) : null}
+          </button>
+        </Tooltip>
+        <Tooltip tip="Переключить тему">
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onToggleTheme}
+            aria-label="Переключить тему"
+          >
+            <Icon name={settings.dark_mode ? "sun" : "moon"} size={17} />
+          </button>
+        </Tooltip>
+
+        <div className="window-capsule">
+          <button
+            type="button"
+            className="window-slot"
+            onClick={() => void windowMinimize()}
+            aria-label="Свернуть"
+          >
+            <Icon name="minimize" size={15} />
+          </button>
+          <button
+            type="button"
+            className="window-slot"
+            onClick={() => void windowToggleMaximize()}
+            aria-label={maximized ? "Восстановить" : "Развернуть"}
+          >
+            <Icon name={maximized ? "restore" : "maximize"} size={14} />
+          </button>
+          <button
+            type="button"
+            className="window-slot close"
+            onClick={() => void windowHide()}
+            aria-label="Свернуть в трей"
+          >
+            <Icon name="close" size={15} />
+          </button>
+        </div>
+      </div>
+    </header>
+  );
+}
