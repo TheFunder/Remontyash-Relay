@@ -150,6 +150,16 @@ enum InternalEvent {
     UpdateFailed(String),
 }
 
+/// Effective subscription User-Agent: per-subscription override, else the global mask.
+fn effective_ua(cfg: &StoredConfig, sub: &Subscription) -> String {
+    crate::ua::resolve_user_agent(
+        &cfg.settings.ua_preset,
+        &cfg.settings.ua_custom,
+        sub.ua_preset.as_deref(),
+        sub.ua_custom.as_deref(),
+    )
+}
+
 fn spawn_active_ping(
     http: &reqwest::Client,
     ev_tx: &UnboundedSender<InternalEvent>,
@@ -878,10 +888,11 @@ async fn run_backend_loop(
                             cfg.subscriptions.push(sub.clone());
                             let _ = save_config(&cfg);
                             snapshot.write().updating_subs = true;
+                            let ua = effective_ua(&cfg, &sub);
                             let hc = http.clone();
                             let etx = ev_tx.clone();
                             tokio::spawn(async move {
-                                let res = fetch_subscription_nodes(&hc, &sub).await;
+                                let res = fetch_subscription_nodes(&hc, &sub, &ua).await;
                                 let _ = etx.send(InternalEvent::SubFinished { sub_id: id, res });
                             });
                         } else {
@@ -954,10 +965,11 @@ async fn run_backend_loop(
                                 cfg.subscriptions.push(sub.clone());
                                 let _ = save_config(&cfg);
                                 snapshot.write().updating_subs = true;
+                                let ua = effective_ua(&cfg, &sub);
                                 let hc = http.clone();
                                 let etx = ev_tx.clone();
                                 tokio::spawn(async move {
-                                    let res = fetch_subscription_nodes(&hc, &sub).await;
+                                    let res = fetch_subscription_nodes(&hc, &sub, &ua).await;
                                     let _ = etx.send(InternalEvent::SubFinished { sub_id: id, res });
                                 });
                             }
@@ -966,10 +978,11 @@ async fn run_backend_loop(
                     UiAction::RefreshSubscription(id) => {
                         if let Some(sub) = cfg.subscriptions.iter().find(|s| s.id == id).cloned() {
                             snapshot.write().updating_subs = true;
+                            let ua = effective_ua(&cfg, &sub);
                             let hc = http.clone();
                             let etx = ev_tx.clone();
                             tokio::spawn(async move {
-                                let res = fetch_subscription_nodes(&hc, &sub).await;
+                                let res = fetch_subscription_nodes(&hc, &sub, &ua).await;
                                 let _ = etx.send(InternalEvent::SubFinished { sub_id: id, res });
                             });
                         }
@@ -978,11 +991,12 @@ async fn run_backend_loop(
                         if !cfg.subscriptions.is_empty() {
                             snapshot.write().updating_subs = true;
                             for sub in cfg.subscriptions.clone() {
+                                let ua = effective_ua(&cfg, &sub);
                                 let hc = http.clone();
                                 let etx = ev_tx.clone();
                                 let id = sub.id.clone();
                                 tokio::spawn(async move {
-                                    let res = fetch_subscription_nodes(&hc, &sub).await;
+                                    let res = fetch_subscription_nodes(&hc, &sub, &ua).await;
                                     let _ = etx.send(InternalEvent::SubFinished { sub_id: id, res });
                                 });
                             }
@@ -1277,6 +1291,7 @@ async fn run_backend_loop(
                         shutdown_done.store(true, Ordering::SeqCst);
                         break;
                     }
+                    UiAction::SetUaMask { .. } | UiAction::SetSubscriptionUa { .. } => {}
                 }
                 sync_snapshot(
                     &snapshot,

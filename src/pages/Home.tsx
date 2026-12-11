@@ -33,6 +33,7 @@ function useSmoothNumber(target: number, rate = 8.5): number {
     let raf = 0;
     let last = performance.now();
     const loop = (now: number) => {
+      if (document.documentElement.classList.contains("tray-sleeping")) return;
       const dt = Math.min((now - last) / 1000, 0.05);
       last = now;
       const goal = target;
@@ -45,7 +46,9 @@ function useSmoothNumber(target: number, rate = 8.5): number {
         setValue(goal);
       }
     };
-    raf = requestAnimationFrame(loop);
+    if (!document.documentElement.classList.contains("tray-sleeping")) {
+      raf = requestAnimationFrame(loop);
+    }
     return () => cancelAnimationFrame(raf);
   }, [target, rate]);
 

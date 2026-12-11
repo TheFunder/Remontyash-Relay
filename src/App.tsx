@@ -61,28 +61,63 @@ function useRenderPause(): boolean {
   const [paused, setPaused] = useState(() => document.hidden);
   useEffect(() => {
     let alive = true;
+    let traySleeping = false;
+    let unlistenTray: (() => void) | null = null;
+
+    const applySleep = (sleeping: boolean) => {
+      document.documentElement.classList.toggle("tray-sleeping", sleeping);
+      if (alive) setPaused(sleeping);
+    };
+
     const update = async () => {
-      const hidden = document.hidden;
-      if (hidden) {
-        if (alive) setPaused(true);
+      if (traySleeping || document.hidden) {
+        applySleep(true);
         return;
       }
       const [visible, minimized] = await Promise.all([
         windowIsVisible().catch(() => true),
         windowIsMinimized().catch(() => false),
       ]);
-      if (alive) setPaused(!visible || minimized);
+      applySleep(!visible || minimized);
     };
-    const onVisibility = () => void update();
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        applySleep(true);
+      } else {
+        void update();
+      }
+    };
+
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("focus", onVisibility);
     const timer = window.setInterval(() => void update(), 1000);
     void update();
+
+    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      import("@tauri-apps/api/event")
+        .then(({ listen }) =>
+          listen<boolean>("app://tray-sleep", (event) => {
+            traySleeping = Boolean(event.payload);
+            applySleep(traySleeping || document.hidden);
+          }),
+        )
+        .then((unlisten) => {
+          if (alive) {
+            unlistenTray = unlisten;
+          } else {
+            unlisten();
+          }
+        })
+        .catch(() => {});
+    }
+
     return () => {
       alive = false;
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("focus", onVisibility);
       window.clearInterval(timer);
+      if (unlistenTray) unlistenTray();
     };
   }, []);
   return paused;

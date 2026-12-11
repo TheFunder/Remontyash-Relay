@@ -121,6 +121,8 @@ fn win_toggle_maximize(window: WebviewWindow) -> Result<(), String> {
 
 #[tauri::command]
 fn win_hide(window: WebviewWindow) -> Result<(), String> {
+    let _ = window.emit("app://tray-sleep", true);
+    let _ = window.minimize();
     window.hide().map_err(|e| e.to_string())
 }
 
@@ -198,6 +200,7 @@ fn show_main_window(app: &AppHandle) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        let _ = window.emit("app://tray-sleep", false);
     }
 }
 
@@ -375,6 +378,8 @@ fn main() {
             let start_minimized = snapshot.settings.start_minimized
                 || std::env::args().any(|a| a == "--autostart");
             if start_minimized {
+                let _ = window.emit("app://tray-sleep", true);
+                let _ = window.minimize();
                 let _ = window.hide();
             } else {
                 let _ = window.show();
@@ -392,6 +397,8 @@ fn main() {
                     .unwrap_or(false);
                 if !quitting {
                     api.prevent_close();
+                    let _ = window.emit("app://tray-sleep", true);
+                    let _ = window.minimize();
                     let _ = window.hide();
                 }
             }
